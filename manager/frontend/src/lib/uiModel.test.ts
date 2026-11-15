@@ -21,6 +21,7 @@ describe('manager UI model', () => {
       'overview',
       'alerts',
       'traffic',
+      'topology',
       'assets',
       'agentLogs',
       'agent',

@@ -13,6 +13,31 @@ import { TYPE_DEFS } from "./adapter-definitions";
 import type { Adapter } from "./types";
 
 describe("shared adapter form model", () => {
+  it("defaults to automatic discovery without OIDs and preserves legacy manual inputs", () => {
+    const draft = newAdapter("input", "SnmpInputAdapter", "sample");
+    draft.configParams.oids = [];
+    expect(draft.configParams.collectionMode).toBe("auto");
+    expect(draft.configParams.profile).toBe("standard");
+    expect(validate(draft, "input")).toEqual({});
+    draft.configParams.collectionMode = "manual";
+    expect(validate(draft, "input")["configParams.oids"]).toBeTruthy();
+    const legacy = hydrate(
+      {
+        type: "snmp",
+        messagetype: "sample",
+        enabled: false,
+        configParams: JSON.stringify({
+          targets: [{ host: "192.0.2.10" }],
+          oids: ["1.3.6.1.2.1.1.5.0"],
+          custom: true,
+        }),
+      },
+      "input",
+    );
+    expect(legacy.configParams.collectionMode).toBe("manual");
+    expect(JSON.parse(serialize(legacy).configParams).custom).toBe(true);
+    expect(validate(legacy, "input")).toEqual({});
+  });
   it.each([
     ["input", "tcp", "TcpInputAdapter", "port"],
     ["input", "snmp_notification", "SnmpNotificationInputAdapter", "configParams.users"],

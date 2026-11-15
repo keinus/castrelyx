@@ -94,6 +94,20 @@ export type MetricPoint = {
   utilizationPct?: number | null;
 };
 
+export type AssetStatusReason = {
+  code?: string;
+  label?: string;
+  severity?: string;
+  detail?: string | null;
+  evidence?: {
+    value: number;
+    threshold: number;
+    operator: 'gte' | 'gt';
+    unit: '%' | 'C' | 'seconds' | 'count';
+  };
+  observations?: Array<{ name?: string; observedAt?: string }>;
+};
+
 export type AssetMetricSummary = {
   id?: number | null;
   assetUid: string;
@@ -110,6 +124,7 @@ export type AssetMetricSummary = {
     registered?: boolean;
     agent?: boolean;
     snmp?: boolean;
+    syslog?: boolean;
     traffic?: boolean;
     diskIo?: boolean;
     security?: boolean;
@@ -145,12 +160,7 @@ export type AssetMetricSummary = {
     events?: AgentEventSummary[];
   };
   signals?: {
-    reasons?: Array<{
-      code?: string;
-      label?: string;
-      severity?: 'warning' | 'critical' | string;
-      detail?: string | null;
-    }>;
+    reasons?: AssetStatusReason[];
     interfacesDown?: number;
     eventCounts?: Record<string, number>;
     lastEventAt?: string | null;

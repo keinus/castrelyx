@@ -1,11 +1,11 @@
-import { Activity, Bell, Boxes, FileText, Gauge, LogOut, Menu, Network, RefreshCw, Router, ScrollText, Search, Server, Settings, ShieldCheck, X } from 'lucide-react';
+import { Activity, Bell, Boxes, FileText, Gauge, LogOut, Menu, Network, RefreshCw, Router, ScrollText, Search, Server, Settings, ShieldCheck, Waypoints, X } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
 import type { DashboardSummary, Role } from '../lib/types';
 import type { MenuItem } from '../lib/uiModel';
 
-const icons = { overview: Gauge, alerts: Bell, traffic: Activity, assets: Boxes, agentLogs: FileText, agent: Server, snmp: Router, castrelsign: ShieldCheck, logparser: ScrollText, settings: Settings };
+const icons = { overview: Gauge, alerts: Bell, traffic: Activity, topology: Waypoints, assets: Boxes, agentLogs: FileText, agent: Server, snmp: Router, castrelsign: ShieldCheck, logparser: ScrollText, settings: Settings };
 const groups = [
-  { label: 'WORKSPACE', ids: ['overview', 'alerts', 'traffic', 'assets', 'agentLogs'] },
+  { label: 'WORKSPACE', ids: ['overview', 'alerts', 'traffic', 'topology', 'assets', 'agentLogs'] },
   { label: 'PLATFORM', ids: ['agent', 'snmp', 'castrelsign', 'logparser', 'settings'] }
 ];
 

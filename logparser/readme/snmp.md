@@ -1,13 +1,40 @@
 # SNMP 수집과 알림 수신
 
-SNMP 구현은 `domain/input/model/snmp`에 있습니다. 기존 `SnmpInputAdapter`는 GET polling을 유지하며, `SnmpNotificationInputAdapter`는 UDP Trap/Inform을 수신합니다. factory/API 타입 이름에는 패키지를 붙이지 않습니다.
+SNMP 구현은 `domain/input/model/snmp`에 있습니다. `SnmpInputAdapter`는 표준 OID 자동 탐색과 GET polling을 수행하며, `SnmpNotificationInputAdapter`는 UDP Trap/Inform을 수신합니다. factory/API 타입 이름에는 패키지를 붙이지 않습니다.
 
 | 입력 type | Alias | 지원 |
 | --- | --- | --- |
-| `SnmpInputAdapter` | `snmp` | v1/v2c/v3 GET polling |
+| `SnmpInputAdapter` | `snmp` | v1 GETNEXT WALK, v2c/v3 GETBULK WALK 및 GET polling |
 | `SnmpNotificationInputAdapter` | `snmp_notification` | v1/v2c/v3 Trap, v2c/v3 Inform |
 
-두 입력 모두 같은 `messagetype`의 `JsonParser`와 출력 어댑터를 연결합니다. GETNEXT/GETBULK/WALK와 인터페이스 자동 탐색은 제공하지 않습니다. Polling에는 인스턴스까지 포함한 숫자 OID를 지정하며, MIB 업로드로 OID 선택 목록과 structured transform 템플릿을 만들 수 있습니다.
+두 입력 모두 같은 `messagetype`의 `JsonParser`와 출력 어댑터를 연결합니다. 새 Poller는 자동 탐색 모드로 시작합니다. IP와 인증정보를 입력하면 표준 프로필에서 읽을 수 있는 실제 OID와 인터페이스 인덱스를 탐색합니다. MIB 업로드는 선택 기능입니다. 수동 모드는 인스턴스까지 포함한 숫자 OID를 지정합니다.
+
+## MIB 없이 자동 구성
+
+1. **Polling → Collection mode → auto**, **Collection profile → standard**를 선택합니다. 새 입력의 기본값입니다.
+2. **Targets**에서 Host를 장비 IP로 바꾸고, v1/v2c community 또는 **Authentication**의 v3 인증정보를 입력합니다.
+3. **Save input**으로 저장하고 Enabled를 켭니다. 최초 수집 때 탐색하고 발견한 항목을 GET으로 주기 조회합니다. 기본 수집 간격은 60초입니다.
+
+프로필은 `system`(SNMPv2-MIB 시스템 정보), `network`(system + IF-MIB/IF-X 인터페이스), `standard`(network + HOST-RESOURCES의 시스템·메모리 크기·CPU 부하·스토리지)입니다. 장비가 지원하고 사용자가 읽을 수 있는 항목만 선택하며 제조사 전용 트리 전체를 탐색하지 않습니다. 프로필은 원시 수집 범위를 정하며, 공통 telemetry 정규화 지원 범위는 아래 표와 같습니다. 제조사 전용 OID는 OIDs 목록으로 추가할 수 있습니다.
+
+`configParams` 최소 예시(v2c):
+
+```json
+{
+  "targets": [{"host": "192.0.2.10"}],
+  "community": "<read-only-community>"
+}
+```
+
+명시적 설정은 `"collectionMode":"auto","profile":"standard"`입니다. `collectionMode` 생략 시 비어 있지 않은 `oids`가 있으면 기존 호환을 위해 `manual`, 없으면 `auto`입니다. 저장된 기존 입력도 UI 편집 시 수동 모드를 유지합니다. `manual` 모드는 OID 최소 1개가 필요하며 WALK를 보내지 않습니다. 자동 모드의 명시적 OID는 공통 추가 항목이며 동일 OID의 이름을 재정의할 수 있습니다.
+
+발견한 OID 목록은 장비별 메모리에 유지하고 재시작 시 다시 탐색합니다. 입력 DB의 OID 목록을 덮어쓰지 않습니다. 기본 15분마다 재탐색해 인터페이스 추가·삭제를 반영하고, 조회한 인스턴스가 사라지면 다음 poll에서 재탐색합니다. 실패하거나 제한에 걸린 재탐색은 이전 목록을 보존하고 다음 poll에 다시 시도합니다.
+
+SNMPv1은 GETNEXT, v2c/v3는 GETBULK를 사용합니다. `tooBig` 응답은 repetitions를 줄이고, GETBULK 오류(`genErr`)/무응답은 GETNEXT로 전환합니다. 일반 GET은 최대 32개씩 보내고 `tooBig`이면 분할합니다. 서브트리 이탈, endOfMibView, v1 noSuchName에서 종료하고 역행/반복 OID는 오류로 표시합니다.
+
+**Advanced**에서 `rediscoveryIntervalMs`(900000), `maxRepetitions`(25), `maxDiscoveredOids`(4096), `discoveryTimeoutMs`(30000), `maxWalkRequests`(256)를 조정합니다. 시간·요청 상한은 장비별 전체 탐색에 적용됩니다. 자동 GET poll에도 별도로 같은 시간 상한을 적용하며, 예산 안의 요청 재시도는 최대 5회입니다. 제한에 걸리면 발견한 부분 목록과 경고를 반환하고, 읽은 표준 항목이 전혀 없으면 error 이벤트를 생성합니다.
+
+poll 이벤트의 `discovery`에는 `profile`, `status`, `discovered_at`, `oid_count`, `interfaces`(if_index/name/description/alias), `warnings`가 들어갑니다. 탐색이 일부 실패하면 `poll_status=partial`이며 Live Tail에서 확인할 수 있습니다. `metrics`의 OID/syntax/status/value 형식과 기존 후속 파이프라인 계약은 유지합니다. 원시 카운터는 누적값이며 속도·사용률 계산에는 기존 정규화 계약을 적용합니다.
 
 ## 워크벤치에서 추가하기
 
@@ -23,7 +50,7 @@ JSON을 직접 작성할 필요가 없으며 폼이 `configParams`를 REST API �
 
 ## 현재 수집할 수 있는 데이터
 
-새 Poller의 기본 OID는 `sysUpTime.0` 하나입니다. 다른 항목은 **Targets → OIDs**에서 이름으로 선택하거나 숫자 OID를 직접 추가합니다. 장비가 해당 OID를 제공하고 설정한 사용자의 읽기 권한이 있어야 합니다.
+새 Poller는 `standard` 자동 탐색 프로필을 사용하며, OIDs 목록의 기본 추가 항목은 `sysUpTime.0`입니다. 다른 추가 항목은 **Targets → OIDs**에서 이름으로 선택하거나 숫자 OID를 직접 추가합니다. 장비가 해당 OID를 제공하고 설정한 사용자의 읽기 권한이 있어야 합니다.
 
 | 구분 | 예시 | 숫자 OID 예시 |
 | --- | --- | --- |
@@ -33,7 +60,7 @@ JSON을 직접 작성할 필요가 없으며 폼이 `configParams`를 REST API �
 | 장비별 항목 | 온도, 팬, 전원 등 장비가 노출하는 값 | 장비의 MIB 문서에 있는 OID를 직접 지정 |
 | 알림 | linkDown/linkUp, coldStart/warmStart, 장비별 알림 | Trap/Inform의 trap_oid와 varbinds를 수신·보존 |
 
-인터페이스·스토리지 인덱스는 직접 지정합니다. MIB는 정의를 해석하는 데 사용하며 WALK/GETBULK 기반 자동 탐색은 없습니다. 트래픽 카운터는 누적값이므로 bps는 시간에 따른 차이를 별도로 계산해야 하며, 메모리/디스크 바이트는 hrStorageAllocationUnits와 함께 계산해야 합니다. 제조사별 알림의 의미나 심각도를 자동 해석하지 않습니다.
+자동 프로필의 인터페이스·스토리지 인덱스는 장비에서 탐색합니다. 수동 추가 OID와 MIB 업로드 항목의 인덱스는 직접 지정합니다. 트래픽 카운터는 누적값이므로 bps는 시간에 따른 차이를 별도로 계산해야 하며, 메모리/디스크 바이트는 hrStorageAllocationUnits와 함께 계산해야 합니다. 제조사별 알림의 의미나 심각도를 자동 해석하지 않습니다.
 
 표준 항목 정의: [SNMPv2-MIB / RFC 3418](https://www.rfc-editor.org/rfc/rfc3418.html), [IF-MIB / RFC 2863](https://www.rfc-editor.org/rfc/rfc2863.html), [HOST-RESOURCES-MIB / RFC 2790](https://www.rfc-editor.org/rfc/rfc2790.html).
 
@@ -52,7 +79,7 @@ ClickHouse telemetry 출력은 지원하는 숫자 OID를 `SnmpHostMetricNormali
 | UCD-DISKIO `diskIONReadX/WrittenX`, `diskIOReads/Writes/BusyTime` | `host.disk.read_bytes/write_bytes/read_ops/write_ops/io_time_ms` | `device` label, BusyTime의 μs→ms. 기존 Manager가 연속 누적값에서 Bps/IOPS/사용률 계산 |
 | LM-SENSORS `lmTempSensorsValue` | `host.temperature.celsius` | milli-℃→℃, 센서 label |
 
-CPU의 측정 구간은 SNMP poll 간격입니다. agent의 짧은 샘플 구간과 다를 수 있으므로 같은 시점의 숫자가 완전히 같다는 의미는 아닙니다. 오류·누락·NaN 값은 정상 0으로 저장하지 않습니다. 프로토콜 자체의 정보나 아직 매핑되지 않은 제조사 OID는 기존 `snmp.*` 이름을 유지하며, 공통 자원 지표로 중복 저장하지 않습니다. GET 인덱스 자동 탐색은 여전히 지원하지 않습니다.
+CPU의 측정 구간은 SNMP poll 간격입니다. agent의 짧은 샘플 구간과 다를 수 있으므로 같은 시점의 숫자가 완전히 같다는 의미는 아닙니다. 오류·누락·NaN 값은 정상 0으로 저장하지 않습니다. 프로토콜 자체의 정보나 아직 매핑되지 않은 제조사 OID는 기존 `snmp.*` 이름을 유지하며, 공통 자원 지표로 중복 저장하지 않습니다. 표준 프로필의 인덱스는 자동 탐색하며, 수동 추가 OID의 인덱스는 직접 지정합니다.
 
 ## OID를 이름으로 추가하기
 

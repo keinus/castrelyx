@@ -37,6 +37,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { AssetFileManager } from './AssetFileManager';
+import { AsuswrtInventoryPanel } from './AsuswrtInventoryPanel';
 import { RouterControlPanel } from './RouterControlPanel';
 import { routerControl } from '../lib/routerControl';
 import { ViewFrame } from '../components/ViewFrame';
@@ -62,6 +63,7 @@ type AssetUpdatePayload = {
 type AssetsViewProps = {
   role: Role;
   assets: Asset[];
+  initialAssetUid?: string;
   onCreate: (payload: AssetCreatePayload) => Promise<Asset | void>;
   onUpdate: (id: number, payload: AssetUpdatePayload) => Promise<Asset | void>;
   onDelete: (id: number) => Promise<void>;
@@ -124,7 +126,7 @@ const emptyOverview: AssetMetricsOverview = {
   assets: []
 };
 
-export function AssetsView({ role, assets, onCreate, onUpdate, onDelete }: AssetsViewProps) {
+export function AssetsView({ role, assets, initialAssetUid = '', onCreate, onUpdate, onDelete }: AssetsViewProps) {
   const [creating, setCreating] = useState(false);
   const [createName, setCreateName] = useState('');
   const [createAssetType, setCreateAssetType] = useState('LINUX_SERVER');
@@ -140,7 +142,7 @@ export function AssetsView({ role, assets, onCreate, onUpdate, onDelete }: Asset
   const [healthFilter, setHealthFilter] = useState<HealthFilter>('all');
   const [overview, setOverview] = useState<AssetMetricsOverview>(emptyOverview);
   const [detail, setDetail] = useState<AssetMetricDetail | null>(null);
-  const [selectedAssetUid, setSelectedAssetUid] = useState('');
+  const [selectedAssetUid, setSelectedAssetUid] = useState(initialAssetUid);
   const [selectedAssetSnapshot, setSelectedAssetSnapshot] = useState<AssetMetricSummary | null>(null);
   const [detailRefreshToken, setDetailRefreshToken] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -901,6 +903,7 @@ function AssetDetailPanel({
             <TabsTrigger value="network">네트워크</TabsTrigger>
             <TabsTrigger value="signals">신호</TabsTrigger>
             <TabsTrigger value="logs">로그</TabsTrigger>
+            {asset.assetType === 'ROUTER' && asset.sources.syslog ? <TabsTrigger value="asuswrt">장비 상태</TabsTrigger> : null}
             {asset.assetType === 'ROUTER' || routerAssetUid === asset.assetUid ? <TabsTrigger value="router">Router 제어</TabsTrigger> : null}
             <TabsTrigger value="files">파일</TabsTrigger>
             <TabsTrigger value="processes">프로세스</TabsTrigger>
@@ -1006,6 +1009,9 @@ function AssetDetailPanel({
           </TabsContent>
 
           {asset.assetType === 'ROUTER' || routerAssetUid === asset.assetUid ? <TabsContent value="router"><RouterControlPanel key={asset.assetUid} assetUid={asset.assetUid} role={role} active={activeDetailTab === 'router'} /></TabsContent> : null}
+          {asset.assetType === 'ROUTER' && asset.sources.syslog ? (
+            <TabsContent value="asuswrt"><AsuswrtInventoryPanel key={asset.assetUid} assetUid={asset.assetUid} /></TabsContent>
+          ) : null}
 
           <TabsContent value="processes">
             <div className="asset-tab-grid">
@@ -1538,6 +1544,7 @@ function SourceBadges({ asset }: { asset: AssetMetricSummary }) {
     ['REG', asset.sources.registered],
     ['AGENT', asset.sources.agent],
     ['SNMP', asset.sources.snmp],
+    ['SYSLOG', asset.sources.syslog],
     ['TRAFFIC', asset.sources.traffic],
     ['DISKIO', asset.sources.diskIo],
     ['SIG', asset.sources.security]

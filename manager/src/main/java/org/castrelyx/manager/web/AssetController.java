@@ -76,6 +76,12 @@ public class AssetController {
     return assetService.mergeCandidates();
   }
 
+  @PostMapping("/{id}/syslog-source")
+  public AssetSourceBinding bindSyslogSource(@PathVariable long id, @Valid @RequestBody RouterSourceRequest request) {
+    return assetService.bindSyslogSource(id, request.sourceId());
+  }
+
+
   @PostMapping("/merge-candidates/{id}/accept")
   public MergeCandidate acceptMergeCandidate(@PathVariable long id) {
     return assetService.acceptMergeCandidate(id);

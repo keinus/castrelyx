@@ -1,0 +1,198 @@
+{
+  "asset": {
+    "id": 6,
+    "assetUid": "manual-2ece820c-ac72-4b82-b4ac-8165101b8d48",
+    "name": "ASUS TUF-AX5400",
+    "assetType": "ROUTER",
+    "managementIp": "192.168.50.1",
+    "location": null,
+    "description": "Internet edge router; ASUS Syslog over UDP 514",
+    "status": "active",
+    "firstSeenAt": "2026-10-30T15:57:39Z",
+    "lastSeenAt": "2026-10-30T15:57:39Z"
+  },
+  "inputId": 5,
+  "parserId": 5,
+  "outputId": 6,
+  "receiver": "192.168.50.21:514/udp",
+  "allowedSender": "192.168.50.1",
+  "actualRouterLogVerified": true,
+  "syntheticVerification": {
+    "status": "PASS",
+    "rawRows": 1,
+    "managerRows": 1,
+    "severity": "WARNING",
+    "sender": "172.20.0.1",
+    "marker": "CASTRELYX_SYSLOG_TEST_d927744958014587b9cb55dcea8f0bd2",
+    "actualRouterEvent": false
+  },
+  "actualRouterRows": 202,
+  "pipelineStatus": {
+    "status": "RUNNING",
+    "inputAdapterCount": 5,
+    "parserCount": 5,
+    "transformCount": 0,
+    "outputAdapterCount": 5,
+    "queueSize": 0,
+    "queueCapacity": 10000,
+    "throughput": 21.265957801406618
+  },
+  "lanVerification": {
+    "status": "PASS",
+    "sender": "192.168.50.113",
+    "acceptedRows": 1,
+    "blockedRows": 0,
+    "testDataRemoved": true
+  },
+  "receiverConfig": {
+    "allowedHosts": [
+      "192.168.50.1"
+    ]
+  },
+  "actualRawRows": 202,
+  "outputMetrics": [
+    {
+      "adapterId": 2,
+      "adapterName": "ClickHouseOutputAdapter",
+      "messageType": "castrelyx-agent-item",
+      "sentCount": 2668,
+      "failedCount": 0,
+      "lastError": null,
+      "lastSuccessAt": 1793376590366,
+      "lastFailureAt": null,
+      "lastLatencyMs": 16,
+      "averageLatencyMs": 0.6595588294602699,
+      "consecutiveFailures": 0,
+      "nextRetryAt": null,
+      "pendingCount": 0,
+      "pendingBytes": 0,
+      "rejectedCount": 0
+    },
+    {
+      "adapterId": 3,
+      "adapterName": "ClickHouseOutputAdapter",
+      "messageType": "security-router",
+      "sentCount": 178,
+      "failedCount": 0,
+      "lastError": null,
+      "lastSuccessAt": 1793376589698,
+      "lastFailureAt": null,
+      "lastLatencyMs": 17,
+      "averageLatencyMs": 20.745258168539326,
+      "consecutiveFailures": 0,
+      "nextRetryAt": null,
+      "pendingCount": 0,
+      "pendingBytes": 0,
+      "rejectedCount": 0
+    },
+    {
+      "adapterId": 4,
+      "adapterName": "ClickHouseOutputAdapter",
+      "messageType": "snmp-server22",
+      "sentCount": 6,
+      "failedCount": 0,
+      "lastError": null,
+      "lastSuccessAt": 1793376578811,
+      "lastFailureAt": null,
+      "lastLatencyMs": 24,
+      "averageLatencyMs": 37.23465,
+      "consecutiveFailures": 0,
+      "nextRetryAt": null,
+      "pendingCount": 0,
+      "pendingBytes": 0,
+      "rejectedCount": 0
+    },
+    {
+      "adapterId": 5,
+      "adapterName": "ClickHouseOutputAdapter",
+      "messageType": "snmp-trap-server22",
+      "sentCount": 0,
+      "failedCount": 0,
+      "lastError": null,
+      "lastSuccessAt": null,
+      "lastFailureAt": null,
+      "lastLatencyMs": null,
+      "averageLatencyMs": null,
+      "consecutiveFailures": 0,
+      "nextRetryAt": null,
+      "pendingCount": 0,
+      "pendingBytes": 0,
+      "rejectedCount": 0
+    },
+    {
+      "adapterId": 6,
+      "adapterName": "ClickHouseOutputAdapter",
+      "messageType": "asus-syslog",
+      "sentCount": 58,
+      "failedCount": 0,
+      "lastError": null,
+      "lastSuccessAt": 1793376587278,
+      "lastFailureAt": null,
+      "lastLatencyMs": 0,
+      "averageLatencyMs": 0.11245055172413793,
+      "consecutiveFailures": 0,
+      "nextRetryAt": null,
+      "pendingCount": 0,
+      "pendingBytes": 0,
+      "rejectedCount": 0
+    }
+  ],
+  "checkedAt": "2026-10-30T16:09:51Z",
+  "router": {
+    "model": "TUF-AX5400",
+    "firmware": "3.0.0.4.388_24446",
+    "remoteLogServer": "192.168.50.21",
+    "port": 514,
+    "configurationVerifiedInChrome": true
+  },
+  "finalization": {
+    "status": "PASS",
+    "storedTimestampVerified": true,
+    "actualHostname": "TUF-AX5400-4DA0-1EFBA6B-C",
+    "logparserArtifactSha256": "a1d9e237281c3588017d9f6e64eacc41e91a2319f425316cbf8e38035536002b"
+  },
+  "parseStatus": [
+    {
+      "parse_status": "parsed",
+      "rows": "202"
+    }
+  ],
+  "testDataRemaining": 0,
+  "managerChromeVerification": {
+    "status": "PASS",
+    "url": "https://192.168.50.21/",
+    "flow": "Assets -> ASUS TUF-AX5400 -> Logs -> DHCP search -> clear search",
+    "actualLogsDisplayed": true,
+    "searchResultRows": 8,
+    "consoleErrors": 0,
+    "mobileTested": false
+  },
+  "logparserEditorChromeVerification": {
+    "status": "BLOCKED",
+    "reason": "Chrome net::ERR_BLOCKED_BY_CLIENT for http://192.168.50.21:8765; API and frontend unit tests passed"
+  },
+  "deployment": {
+    "server": "192.168.50.21",
+    "root": "/home/keinus/castrelyx",
+    "backup": "/home/keinus/castrelyx/.codex-backups/asus-syslog-20261031",
+    "logparserImage": "sha256:a17fc23612bfc64e722759306e0e080c28e8b1e7e585caa21b9494cbbc9971b4",
+    "managerImage": "sha256:792413078a02e0f2189109b06104c12b2050d3ad285a3f4059540f6a39b3a261"
+  },
+  "tests": {
+    "finalDeployedBaseline": {
+      "tests": 11,
+      "failures": 0,
+      "errors": 0
+    },
+    "managerFullSuite": "PASS (348 tests at initial deployment)",
+    "logparserFullSuite": "PASS before concurrent SNMP working-tree edits",
+    "frontend": "PASS (46 tests and production build)",
+    "finalTestCommand": "gradlew.bat asusDeploymentTest -PskipFrontend=true --offline -I .codex-deploy/asus-syslog-20261031/isolated.init.gradle",
+    "workingTreeNote": "Concurrent SNMP discovery changes caused an intermediate whole-project compile failure. Final ASUS tests use isolated runtime classes extracted from the deployed baseline."
+  },
+  "countsAreLiveSnapshots": true,
+  "screenshots": {
+    "router": "router-settings.jpg",
+    "manager": "manager-dhcp-logs.jpg"
+  }
+}

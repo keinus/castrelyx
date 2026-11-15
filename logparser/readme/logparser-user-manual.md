@@ -1,5 +1,7 @@
 # LogParser 상세 사용 매뉴얼
 
+ASUS 공유기 수집 설정은 [ASUS Syslog 운영 안내](asus-syslog.md)를 참고합니다.
+
 이 문서는 현재 코드 기준의 Logparser 관리 UI와 REST API 사용 설명서입니다. adapter type, 필수 필드, `configParams` 예시는 `ConfigMetadataService`, `InputAdapterConfig`, `OutputAdapterConfig`, `ConfigValidationService`, 실제 adapter 구현을 기준으로 정리했습니다.
 
 ## 1. 접속과 기본 개념
@@ -237,7 +239,9 @@ client certificate이 필요한 RabbitMQ 환경에서는 `keyStorePath`, `keySto
 
 **SNMP poller → Targets → Import MIB files**에서 제조사 MIB와 의존 MIB를 함께 업로드하면 읽기 가능한 OID 목록이 표시됩니다. 스칼라는 `.0`이 자동 추가되고 테이블은 Instance suffix를 입력합니다. **Add OIDs and template**으로 OID 초안과 reusable structured transform 템플릿을 만든 뒤 **Save input**, **Field mapping → Mapping template → Apply template** 순서로 적용합니다. 업로드만으로 기존 매핑을 교체하지 않습니다.
 
-`SnmpInputAdapter`는 `targets[]`와 `oids[]`가 필요합니다.
+새 `SnmpInputAdapter`는 **Polling → Collection mode: auto / Collection profile: standard**가 기본입니다. **Targets**의 IP와 community 또는 v3 인증정보를 입력하고 저장·활성화하면 지원되는 표준 OID와 실제 인터페이스·CPU·스토리지 인덱스를 자동 탐색합니다. `targets[]`는 필수이며 `oids[]`와 MIB 업로드는 자동 모드에서 선택입니다. 프로필 `network`는 시스템과 인터페이스, `system`은 시스템 정보만 수집합니다. 재탐색은 기본 15분마다 실행하고 Live Tail의 `discovery`에서 목록·경고를 확인합니다. Advanced에서 시간·항목·요청 상한을 설정합니다. 탐색 목록은 장비별 런타임 캐시이며 재시작 시 다시 탐색합니다.
+
+기존 `oids[]`만 있는 설정은 수동 GET 모드를 유지합니다. 수동 모드를 선택하면 최소 하나의 완성된 숫자 OID가 필요합니다. 아래는 수동 설정 예시입니다.
 
 ```json
 {
@@ -290,7 +294,7 @@ SNMPv3 `authPriv` 예시는 다음과 같습니다.
 }
 ```
 
-대상 수와 OID 수가 많으면 한 polling 주기에 `target_count * oid_count` 만큼 요청이 생깁니다. `intervalMs`, `timeoutMs`, `retries`, `workerThreads`, `queueSize`를 함께 조정합니다.
+일반 GET은 장비별 최대 32개 OID씩 묶고 `tooBig` 응답이면 분할합니다. 자동 모드는 최초 및 재탐색 시 추가 WALK 요청이 발생합니다. `intervalMs`, `timeoutMs`, `retries`, `workerThreads`, `queueSize`와 자동 탐색 상한을 함께 조정합니다.
 
 ### Castrelyx agent TCP mTLS gzip 입력
 

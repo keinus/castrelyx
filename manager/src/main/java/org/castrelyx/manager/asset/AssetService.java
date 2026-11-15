@@ -267,6 +267,21 @@ public class AssetService {
     return bindSource(assetId,SourceType.SECURITY_ROUTER,sourceId,"syslog-tls",100);
   }
 
+  @org.springframework.transaction.annotation.Transactional
+  public AssetSourceBinding bindSyslogSource(long assetId, String sourceId) {
+    var asset = getAsset(assetId);
+    if (sourceId == null || !sourceId.equals(asset.managementIp()))
+      throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST,
+          "Syslog source must match the asset management IP");
+    var matches = jdbcTemplate.query("select asset_id from asset_source_bindings where source_type='SYSLOG' and source_id=?",
+        (rs, n) -> rs.getLong(1), sourceId);
+    if (matches.stream().anyMatch(id -> id != assetId))
+      throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.CONFLICT,
+          "Syslog source is already bound to another asset");
+    return sources(assetId).stream().filter(v -> v.sourceType() == SourceType.SYSLOG && v.sourceId().equals(sourceId))
+        .findFirst().orElseGet(() -> bindSource(assetId, SourceType.SYSLOG, sourceId, "syslog-udp", 70));
+  }
+
   private static String normalizeRequired(String value) {
     return value == null ? null : value.trim();
   }

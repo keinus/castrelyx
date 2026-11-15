@@ -33,7 +33,7 @@ class ClickHouseClientTest {
     var page=client.queryAssetLogEvents("1h","WARNING","asset-1","zeek","a\\'b",1,10);
     assertThat(page).containsEntry("hasMore",true).containsEntry("nextOffset",11);
     assertThat((List<?>)page.get("items")).hasSize(1);
-    assertThat(queries.getFirst()).contains("source_type IN ('AGENT', 'SECURITY_ROUTER')", "LIMIT 1 BY source_type, source_id, log_key", "LIMIT 2 OFFSET 10", "'log_family') = 'zeek'", "a\\\\''b");
+    assertThat(queries.getFirst()).contains("source_type IN ('AGENT', 'SECURITY_ROUTER', 'SYSLOG')", "LIMIT 1 BY source_type, source_id, log_key", "LIMIT 2 OFFSET 10", "'log_family') = 'zeek'", "a\\\\''b");
     server.verify();
   }
   @Test

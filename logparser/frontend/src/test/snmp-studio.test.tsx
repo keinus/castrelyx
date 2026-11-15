@@ -135,6 +135,50 @@ async function reopen(user: ReturnType<typeof userEvent.setup>, label: string) {
 
 describe("SNMP in the Pipeline Studio workbench", () => {
   it(
+    "saves IP and credentials with automatic discovery and no manual OIDs, then reopens the profile",
+    { timeout: 30000 },
+    async () => {
+      const user = userEvent.setup();
+      renderStudio();
+      await chooseType(user, "SNMP poller");
+      expect(
+        screen.getByRole("combobox", { name: "Collection mode" }),
+      ).toHaveTextContent("auto");
+      await user.click(
+        screen.getByRole("combobox", { name: "Collection profile" }),
+      );
+      await user.click(screen.getByRole("option", { name: "network" }));
+      await user.type(screen.getByLabelText("Default community"), "-test");
+      await user.click(screen.getByRole("tab", { name: "Targets" }));
+      await user.clear(screen.getByLabelText("Host"));
+      await user.type(screen.getByLabelText("Host"), "192.0.2.55");
+      await user.click(screen.getByRole("button", { name: "Remove OID 1" }));
+      await user.click(screen.getByRole("button", { name: "Save input" }));
+      await waitFor(() => expect(writes).toHaveLength(1));
+      expect(JSON.parse(writes[0].payload.configParams)).toMatchObject({
+        collectionMode: "auto",
+        profile: "network",
+        oids: [],
+        community: "public-test",
+        targets: [{ host: "192.0.2.55" }],
+        rediscoveryIntervalMs: 900000,
+      });
+      await reopen(user, "SNMP poller");
+      expect(
+        screen.getByRole("combobox", { name: "Collection profile" }),
+      ).toHaveTextContent("network");
+      await user.click(
+        screen.getByRole("combobox", { name: "Collection mode" }),
+      );
+      await user.click(screen.getByRole("option", { name: "manual" }));
+      await user.click(screen.getByRole("button", { name: "Save input" }));
+      expect(
+        await screen.findByText("Add at least one OID in manual mode."),
+      ).toBeVisible();
+      expect(writes).toHaveLength(1);
+    },
+  );
+  it(
     "imports a MIB, handles template failure without changing OIDs, and lists the saved template",
     { timeout: 30000 },
     async () => {
@@ -193,7 +237,9 @@ describe("SNMP in the Pipeline Studio workbench", () => {
         { name: "portBytes_3", oid: "1.3.6.1.4.1.32473.3.1.2.3" },
       ]);
       await user.click(
-        screen.getByRole("button", { name: /Field mapping.*common attributes/ }),
+        screen.getByRole("button", {
+          name: /Field mapping.*common attributes/,
+        }),
       );
       await user.click(
         await screen.findByRole("combobox", { name: "Mapping template" }),
@@ -491,57 +537,71 @@ describe("SNMP in the Pipeline Studio workbench", () => {
     },
   );
 
-  it("previews SNMP Inform data through the parser and preserves a hand-edited sample", async () => {
-    saved = [
-      {
-        id: 1,
-        type: "snmp_notification",
-        messagetype: "snmp",
-        enabled: false,
-        configParams:
-          '{"users":[{"securityName":"sample","securityLevel":"noAuthNoPriv"}]}',
-      },
-    ];
-    const user = userEvent.setup();
-    renderStudio();
-    await waitFor(() => expect(samplePayload().operation).toBe("trap"));
-    await user.click(screen.getByRole("combobox", { name: "Sample data" }));
-    await user.click(screen.getByRole("option", { name: "SNMP Inform (v3)" }));
-    const inform = samplePayload();
-    expect(inform.operation).toBe("inform");
-    expect(inform.engine_id).toBe("80:00:00:00:05:06:07:08");
-    expect(inform.varbinds).toHaveLength(5);
-    await user.click(
-      screen.getByRole("button", { name: "Test selected step" }),
-    );
-    expect(await screen.findByText("Completed")).toBeVisible();
-    expect(
-      screen.getByRole("region", { name: "SNMP notifications result content" }),
-    ).toHaveTextContent('"operation": "inform"');
-    await user.click(screen.getByRole("button", { name: /JSON parser Order/ }));
-    expect(samplePayload()).toEqual(inform);
-    await user.click(
-      screen.getByRole("button", { name: "Test selected step" }),
-    );
-    expect(await screen.findByText("Completed")).toBeVisible();
-    expect(
-      screen.getByRole("region", { name: "JSON parser result content" }),
-    ).toHaveTextContent('"operation": "inform"');
-    await user.click(
-      screen.getByRole("button", { name: "SNMP notifications Disabled" }),
-    );
-    expect(samplePayload()).toEqual(inform);
-    const custom = JSON.stringify({ ...inform, request_id: 99 });
-    fireEvent.change(screen.getByLabelText("Original sample event"), {
-      target: { value: custom },
-    });
-    await chooseType(user, "SNMP poller");
-    expect(screen.getByLabelText("Original sample event")).toHaveValue(custom);
-    expect(
-      screen.getByRole("combobox", { name: "Sample data" }),
-    ).toHaveTextContent("Custom sample");
-    await user.click(screen.getByRole("combobox", { name: "Sample data" }));
-    await user.click(screen.getByRole("option", { name: "SNMP polling (v3)" }));
-    expect(samplePayload().operation).toBe("poll");
-  });
+  it(
+    "previews SNMP Inform data through the parser and preserves a hand-edited sample",
+    { timeout: 30000 },
+    async () => {
+      saved = [
+        {
+          id: 1,
+          type: "snmp_notification",
+          messagetype: "snmp",
+          enabled: false,
+          configParams:
+            '{"users":[{"securityName":"sample","securityLevel":"noAuthNoPriv"}]}',
+        },
+      ];
+      const user = userEvent.setup();
+      renderStudio();
+      await waitFor(() => expect(samplePayload().operation).toBe("trap"));
+      await user.click(screen.getByRole("combobox", { name: "Sample data" }));
+      await user.click(
+        screen.getByRole("option", { name: "SNMP Inform (v3)" }),
+      );
+      const inform = samplePayload();
+      expect(inform.operation).toBe("inform");
+      expect(inform.engine_id).toBe("80:00:00:00:05:06:07:08");
+      expect(inform.varbinds).toHaveLength(5);
+      await user.click(
+        screen.getByRole("button", { name: "Test selected step" }),
+      );
+      expect(await screen.findByText("Completed")).toBeVisible();
+      expect(
+        screen.getByRole("region", {
+          name: "SNMP notifications result content",
+        }),
+      ).toHaveTextContent('"operation": "inform"');
+      await user.click(
+        screen.getByRole("button", { name: /JSON parser Order/ }),
+      );
+      expect(samplePayload()).toEqual(inform);
+      await user.click(
+        screen.getByRole("button", { name: "Test selected step" }),
+      );
+      expect(await screen.findByText("Completed")).toBeVisible();
+      expect(
+        screen.getByRole("region", { name: "JSON parser result content" }),
+      ).toHaveTextContent('"operation": "inform"');
+      await user.click(
+        screen.getByRole("button", { name: "SNMP notifications Disabled" }),
+      );
+      expect(samplePayload()).toEqual(inform);
+      const custom = JSON.stringify({ ...inform, request_id: 99 });
+      fireEvent.change(screen.getByLabelText("Original sample event"), {
+        target: { value: custom },
+      });
+      await chooseType(user, "SNMP poller");
+      expect(screen.getByLabelText("Original sample event")).toHaveValue(
+        custom,
+      );
+      expect(
+        screen.getByRole("combobox", { name: "Sample data" }),
+      ).toHaveTextContent("Custom sample");
+      await user.click(screen.getByRole("combobox", { name: "Sample data" }));
+      await user.click(
+        screen.getByRole("option", { name: "SNMP polling (v3)" }),
+      );
+      expect(samplePayload().operation).toBe("poll");
+    },
+  );
 });

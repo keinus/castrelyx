@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { api, bootstrap as loadBootstrap } from './lib/api';
 import type { AlertRow, Asset, BootstrapState, DashboardSummary, Role } from './lib/types';
 import { menuItemsForRole, type MenuItem } from './lib/uiModel';
@@ -35,6 +35,22 @@ const fallbackSummary: DashboardSummary = {
 const fallbackAlerts: AlertRow[] = [];
 const fallbackAssets: Asset[] = [];
 const kst = 'ko-KR';
+const NetworkTopologyView = lazy(() => import('./views/NetworkTopologyView'));
+
+function hasTopologyUrl() {
+  return new URLSearchParams(window.location.search).get('view') === 'topology';
+}
+
+function syncTopologyUrl(topology: boolean) {
+  const url = new URL(window.location.href);
+  if (topology) url.searchParams.set('view', 'topology');
+  else if (hasTopologyUrl()) {
+    url.searchParams.delete('view');
+    url.searchParams.delete('router');
+    url.searchParams.delete('topology');
+  }
+  if (url.href !== window.location.href) window.history.pushState(null, '', url);
+}
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof Error) {
@@ -63,7 +79,8 @@ function focusViewHeadingAfterCommit() {
 
 export default function App({ bootstrap }: AppProps) {
   const [boot, setBoot] = useState<BootstrapState | null>(bootstrap ?? null);
-  const [active, setActive] = useState('overview');
+  const [active, setActive] = useState(() => hasTopologyUrl() ? 'topology' : 'overview');
+  const [assetToOpen, setAssetToOpen] = useState('');
   const [summary, setSummary] = useState<DashboardSummary>(fallbackSummary);
   const [assets, setAssets] = useState<Asset[]>(fallbackAssets);
   const [alerts, setAlerts] = useState<AlertRow[]>(fallbackAlerts);
@@ -100,6 +117,14 @@ export default function App({ bootstrap }: AppProps) {
   useEffect(() => {
     void loadBootstrapState();
   }, [loadBootstrapState]);
+
+  useEffect(() => {
+    function onLocationChange() {
+      setActive(current => hasTopologyUrl() ? 'topology' : current === 'topology' ? 'overview' : current);
+    }
+    window.addEventListener('popstate', onLocationChange);
+    return () => window.removeEventListener('popstate', onLocationChange);
+  }, []);
 
   const loadWorkspace = useCallback(async () => {
     if (!boot?.authenticated) {
@@ -176,6 +201,8 @@ export default function App({ bootstrap }: AppProps) {
       setWorkspaceError(null);
       setAuthError(null);
       setMenuSearch('');
+      setAssetToOpen('');
+      syncTopologyUrl(false);
       setActive('overview');
     } catch (error) {
       setWorkspaceError(getErrorMessage(error));
@@ -243,16 +270,18 @@ export default function App({ bootstrap }: AppProps) {
         return;
       }
       popup?.close();
+      syncTopologyUrl(false);
       setActive('logparser');
       focusViewHeadingAfterCommit();
     } catch {
       popup?.close();
+      syncTopologyUrl(false);
       setActive('logparser');
       focusViewHeadingAfterCommit();
     }
   }
 
-  function openMenuItem(itemId: string) {
+  function openMenuItem(itemId: string, assetUid = '') {
     const menu = menuItemsForRole(boot?.user?.role ?? 'VIEWER');
     if (!menu.some((item) => item.id === itemId)) {
       return;
@@ -262,6 +291,8 @@ export default function App({ bootstrap }: AppProps) {
       setMobileMenuOpen(false);
       return;
     }
+    setAssetToOpen(assetUid);
+    syncTopologyUrl(itemId === 'topology');
     setActive(itemId);
     setMobileMenuOpen(false);
     focusViewHeadingAfterCommit();
@@ -343,6 +374,7 @@ export default function App({ bootstrap }: AppProps) {
     >
       <ViewSwitch
         active={activeView}
+        assetToOpen={assetToOpen}
         role={role}
         username={boot.user?.username ?? 'viewer'}
         navigationItems={menu}
@@ -362,6 +394,7 @@ export default function App({ bootstrap }: AppProps) {
 
 function ViewSwitch({
   active,
+  assetToOpen,
   role,
   username,
   navigationItems,
@@ -376,13 +409,14 @@ function ViewSwitch({
   onResolveAlert
 }: {
   active: string;
+  assetToOpen: string;
   role: Role;
   username: string;
   navigationItems: MenuItem[];
   summary: DashboardSummary;
   assets: Asset[];
   alerts: AlertRow[];
-  onNavigate: (id: string) => void;
+  onNavigate: (id: string, assetUid?: string) => void;
   onCreateAsset: (payload: { name: string; assetType: string; managementIp?: string; location?: string; description?: string }) => Promise<Asset | void>;
   onUpdateAsset: (id: number, payload: { name: string; location?: string; description?: string }) => Promise<Asset | void>;
   onDeleteAsset: (id: number) => Promise<void>;
@@ -392,9 +426,13 @@ function ViewSwitch({
   const props = useMemo(() => ({ role }), [role]);
   switch (active) {
     case 'assets':
-      return <AssetsView role={props.role} assets={assets} onCreate={onCreateAsset} onUpdate={onUpdateAsset} onDelete={onDeleteAsset} />;
+      return <AssetsView key={assetToOpen} initialAssetUid={assetToOpen} role={props.role} assets={assets} onCreate={onCreateAsset} onUpdate={onUpdateAsset} onDelete={onDeleteAsset} />;
     case 'traffic':
       return <TrafficView />;
+    case 'topology':
+      return <Suspense fallback={<p className="notice" role="status">토폴로지를 불러오는 중입니다.</p>}>
+        <NetworkTopologyView assets={assets} alerts={alerts} onOpenAsset={assetUid => onNavigate('assets', assetUid)} />
+      </Suspense>;
     case 'agent':
       return <AgentDashboardView role={role} />;
     case 'agentLogs':

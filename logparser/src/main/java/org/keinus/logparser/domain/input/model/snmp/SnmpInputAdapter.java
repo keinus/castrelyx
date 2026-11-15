@@ -57,7 +57,7 @@ public class SnmpInputAdapter extends InputAdapter {
     private SnmpInputAdapter(InputAdapterConfig config, SnmpClient snmpClient, boolean ownsClient) throws IOException {
         super(config);
         this.collectorConfig = CollectorConfig.from(config);
-        this.snmpClient = snmpClient != null ? snmpClient : new SnmpPollClient(collectorConfig.targets());
+        this.snmpClient = snmpClient != null ? snmpClient : new SnmpPollClient(collectorConfig.targets(), collectorConfig.discovery());
         this.ownsClient = ownsClient;
         this.eventQueue = new LinkedBlockingQueue<>(collectorConfig.queueSize());
         this.pollExecutor = Executors.newFixedThreadPool(collectorConfig.workerThreads(), runnable -> {
@@ -129,6 +129,11 @@ public class SnmpInputAdapter extends InputAdapter {
                 && metric.containsKey("status") && !"success".equals(metric.get("status"))).count();
         payload.put("poll_status", failures == 0 ? "success" : failures == metrics.size() ? "error" : "partial");
         payload.put("metrics", metrics);
+        Map<String, Object> discovery = snmpClient.discovery(target);
+        if (!discovery.isEmpty()) {
+            payload.put("discovery", discovery);
+            if ("partial".equals(discovery.get("status")) && failures == 0) payload.put("poll_status", "partial");
+        }
         return payload;
     }
 
@@ -191,6 +196,8 @@ public class SnmpInputAdapter extends InputAdapter {
 
         default void close() throws IOException {
         }
+
+        default Map<String, Object> discovery(SnmpTarget target) { return Map.of(); }
     }
 
     public record SnmpTarget(
@@ -224,7 +231,8 @@ public class SnmpInputAdapter extends InputAdapter {
             int timeoutMs,
             int retries,
             int workerThreads,
-            int queueSize
+            int queueSize,
+            SnmpDiscoveryConfig discovery
     ) {
         static CollectorConfig from(InputAdapterConfig config) throws IOException {
             if (config.getConfigParams() == null || config.getConfigParams().isBlank()) {
@@ -236,7 +244,8 @@ public class SnmpInputAdapter extends InputAdapter {
             String defaultVersion = text(root, "version", "2c");
 
             List<SnmpTarget> targets = readTargets(root, defaultCommunity, defaultVersion);
-            List<SnmpOid> oids = readOids(root);
+            SnmpDiscoveryConfig discovery = SnmpDiscoveryConfig.from(root);
+            List<SnmpOid> oids = readOids(root, discovery.enabled());
             long intervalMs = number(root, "intervalMs", DEFAULT_INTERVAL_MS);
             int timeoutMs = config.getTimeoutMs() != null ? config.getTimeoutMs() : (int) number(root, "timeoutMs", DEFAULT_TIMEOUT_MS);
             int retries = (int) number(root, "retries", 0);
@@ -254,7 +263,8 @@ public class SnmpInputAdapter extends InputAdapter {
                     Math.max(100, timeoutMs),
                     Math.max(0, retries),
                     Math.max(1, Math.min(workerThreads, Math.max(1, targets.size()))),
-                    Math.max(1, queueSize)
+                    Math.max(1, queueSize),
+                    discovery
             );
         }
 
@@ -293,8 +303,9 @@ public class SnmpInputAdapter extends InputAdapter {
             return targets;
         }
 
-        private static List<SnmpOid> readOids(JsonNode root) {
+        private static List<SnmpOid> readOids(JsonNode root, boolean auto) {
             JsonNode oidNodes = root.get("oids");
+            if (auto && (oidNodes == null || oidNodes.isArray() && oidNodes.isEmpty())) return List.of();
             if (oidNodes == null || !oidNodes.isArray() || oidNodes.isEmpty()) {
                 throw new IllegalArgumentException("SNMP configParams.oids must contain at least one OID");
             }

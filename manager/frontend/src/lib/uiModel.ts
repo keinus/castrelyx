@@ -17,6 +17,7 @@ export function menuItemsForRole(role: Role): MenuItem[] {
     ['overview', 'Operations'],
     ['alerts', 'Incidents'],
     ['traffic', 'Network'],
+    ['topology', '토폴로지'],
     ['assets', 'Assets'],
     ['agentLogs', 'Hunt'],
     ['agent', 'Collection'],

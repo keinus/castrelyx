@@ -78,4 +78,32 @@ class UdpInputAdapterTest {
         LogEvent event = adapter.run();
         assertThat(event).isNull();
     }
+
+    @Test
+    void allowlistRejectsOtherSenders() throws Exception {
+        config.setHost("127.0.0.1");
+        config.setConfigParams("{\"allowedHosts\":[\"192.0.2.1\"]}");
+        adapter = new UdpInputAdapter(config);
+        byte[] bytes = "not the router".getBytes();
+        try (var socket = new DatagramSocket()) {
+            socket.send(new DatagramPacket(bytes, bytes.length, InetAddress.getByName("127.0.0.1"), testPort));
+        }
+        assertThat(adapter.run()).isNull();
+    }
+
+    @Test
+    void longDatagramAfterShortOneIsNotTruncated() throws Exception {
+        config.setHost("127.0.0.1");
+        config.setConfigParams("{\"allowedHosts\":[\"127.0.0.1\"]}");
+        adapter = new UdpInputAdapter(config);
+        try (var socket = new DatagramSocket()) {
+            for (String text : new String[]{"short", "한글".repeat(2000)}) {
+                byte[] bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                socket.send(new DatagramPacket(bytes, bytes.length, InetAddress.getByName("127.0.0.1"), testPort));
+                var event = adapter.run();
+                assertThat(event.getOriginalText()).isEqualTo(text);
+                assertThat(event.getSourceHost()).isEqualTo("127.0.0.1");
+            }
+        }
+    }
 }

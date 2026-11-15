@@ -754,7 +754,7 @@ export function PipelineStudio() {
                 </Field>
                 <p className="text-xs text-muted-foreground">
                   Example data for testing, not live device data. SNMP polling
-                  collects only the OIDs configured under Targets.
+                  uses the automatic collection profile or the manual OIDs configured under Targets.
                 </p>
                 <CodeInput
                   id="pipeline-sample"

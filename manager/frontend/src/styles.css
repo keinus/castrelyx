@@ -9172,6 +9172,44 @@ tr:last-child td {
   font-size: 10px;
 }
 
+.ar-resource-status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  white-space: normal;
+}
+
+.ar-resource-status > .ar-resource-health {
+  max-width: 100%;
+  white-space: inherit;
+  word-break: keep-all;
+}
+
+.ar-resource-status-reason {
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  color: var(--ar-text);
+  font-size: 12px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+}
+
+.ar-resource-status-reason > span {
+  min-width: 0;
+}
+
+.ar-resource-status-reason small {
+  color: var(--ar-muted);
+  font-size: inherit;
+  white-space: nowrap;
+}
+
 .ar-resource-health {
   display: inline-flex;
   align-items: center;
@@ -9344,6 +9382,41 @@ tr:last-child td {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
+.ar-status-evidence > ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ar-status-evidence li {
+  display: grid;
+  gap: 4px;
+  padding: 8px 0;
+}
+
+.ar-status-evidence li + li {
+  border-top: 1px solid var(--ar-border);
+}
+
+.ar-status-evidence-reason {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.ar-status-evidence-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  color: var(--ar-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .ar-resource-detail-io-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -9465,6 +9538,16 @@ tr:last-child td {
     gap: 8px;
     padding: 4px 9px;
     border-bottom: 1px solid var(--ar-border);
+  }
+
+  .ar-resource-mobile-card-header .ar-resource-status {
+    max-width: min(10rem, 40vw);
+    align-items: flex-end;
+    text-align: right;
+  }
+
+  .ar-resource-mobile-card-header .ar-resource-status-reason {
+    justify-content: flex-end;
   }
 
   .ar-resource-mobile-card-header > button {

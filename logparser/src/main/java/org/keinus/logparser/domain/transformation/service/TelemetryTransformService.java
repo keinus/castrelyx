@@ -58,6 +58,29 @@ public class TelemetryTransformService {
             kind = "snmp";
         }
         Instant observedAt = observedAt(event, payload);
+        if ("syslog".equals(event.path("protocol").asText()) && event.hasNonNull("syslog_sender")) {
+            String sender = event.path("syslog_sender").asText();
+            var body = OBJECT_MAPPER.createObjectNode();
+            body.put("message", event.path("syslog_MESSAGE").asText());
+            body.put("program", event.path("syslog_TAG").asText(""));
+            body.put("source_name", "asuswrt/" + event.path("syslog_TAG").asText("syslog"));
+            body.put("hostname", event.path("syslog_HOST").asText(""));
+            body.put("device_timestamp", event.path("syslog_TIMESTAMP").asText(""));
+            body.put("received_at", event.path("syslog_received_at").asText());
+            body.put("stored_at", Instant.now().toString());
+            body.put("source_ip", sender);
+            body.put("log_family", "syslog");
+            body.put("provider", "asuswrt");
+            body.put("transport", "udp");
+            body.put("authenticated", false);
+            body.put("parse_status", "false".equals(event.path("syslog_DECODE_ERRORS").asText()) ? "parsed" : "unparsed");
+            body.put("raw", event.path("syslog_raw").asText());
+            if (event.has("syslog_FACILITY")) body.set("facility", event.get("syslog_FACILITY"));
+            // Yearless device time may be stale before NTP sync. Use receipt time for the timeline.
+            eventRows.add(eventRow(instant(event.path("syslog_received_at").asText(), observedAt), sender,
+                    "SYSLOG", sender, "syslog.message", event.path("syslog_SEVERITY_TEXT").asText("INFO"), json(body)));
+            return;
+        }
         if ("snmp".equalsIgnoreCase(kind)) {
             addSnmpRows(record, event, payload, observedAt, metricRows, stateRows, eventRows);
             return;

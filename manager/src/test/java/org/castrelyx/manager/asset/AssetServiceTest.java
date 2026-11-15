@@ -45,6 +45,16 @@ class AssetServiceTest {
   }
 
   @Test
+  void syslogBindingIsIdempotentAndMustMatchRegisteredManagementIp() {
+    var asset = assetService.createManualAsset(new AssetCreateRequest("ASUS", AssetType.ROUTER, "192.168.50.1", null, null));
+    var source = assetService.bindSyslogSource(asset.id(), "192.168.50.1");
+    assertThat(assetService.bindSyslogSource(asset.id(), "192.168.50.1").id()).isEqualTo(source.id());
+    assertThat(source.sourceType()).isEqualTo(SourceType.SYSLOG);
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> assetService.bindSyslogSource(asset.id(), "192.168.50.2"))
+        .isInstanceOf(org.springframework.web.server.ResponseStatusException.class);
+  }
+
+  @Test
   void createsManualAssetAndBindsAgentAndSnmpSources() {
     Asset created = assetService.createManualAsset(new AssetCreateRequest(
         "edge-router",

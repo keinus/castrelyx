@@ -93,6 +93,12 @@ public class ConfigValidationService {
             } catch (Exception e) { errors.add(e.getMessage()); }
         }
 
+        if (Set.of("udp", "udpinputadapter").contains(type)) {
+            try {
+                org.keinus.logparser.domain.input.model.UdpInputAdapter.readAllowedHosts(entity.getConfigParams());
+            } catch (Exception e) { errors.add(e.getMessage()); }
+        }
+
         return new ValidationResult(errors.isEmpty(), errors);
     }
 
@@ -126,11 +132,12 @@ public class ConfigValidationService {
 
         try {
             JsonNode root = OBJECT_MAPPER.readTree(configParams);
+            if (root == null || !root.isObject()) {
+                errors.add("SNMP configParams must be an object");
+                return;
+            }
             if (!root.hasNonNull("targets") || !root.get("targets").isArray() || root.get("targets").isEmpty()) {
                 errors.add("configParams.targets must contain at least one target");
-            }
-            if (!root.hasNonNull("oids") || !root.get("oids").isArray() || root.get("oids").isEmpty()) {
-                errors.add("configParams.oids must contain at least one OID");
             }
             validateSnmpV3Targets(root, errors);
             if (errors.isEmpty()) SnmpInputAdapter.validateConfig(snmpConfig(entity));
@@ -402,6 +409,11 @@ public class ConfigValidationService {
                 "http", "httpparser"
         ).contains(type) && entity.getType() != null && !entity.getType().trim().isEmpty()) {
             errors.add("Unsupported parser type: " + entity.getType());
+        }
+
+        if (Set.of("rfc3164", "rfc3164syslogparser").contains(type)) {
+            try { new org.keinus.logparser.domain.parse.model.RFC3164SyslogParser().init(entity.getParam()); }
+            catch (Exception e) { errors.add(e.getMessage()); }
         }
 
         return new ValidationResult(errors.isEmpty(), errors);

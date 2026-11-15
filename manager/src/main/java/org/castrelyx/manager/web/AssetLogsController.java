@@ -25,7 +25,7 @@ public class AssetLogsController {
     Integer count=jdbc.queryForObject("select count(*) from assets where asset_uid=?",Integer.class,assetUid);
     if (count==null || count==0) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Asset not registered");
     if (offset<0 || offset>100000 || limit<1 || limit>300 || query.length()>256 ||
-        !java.util.Set.of("ALL","audit","security","zeek").contains(family) ||
+        !java.util.Set.of("ALL","audit","security","zeek","syslog").contains(family) ||
         !java.util.Set.of("ALL","INFO","WARNING","ERROR","CRITICAL").contains(severity) ||
         !java.util.Set.of("15m","30m","1h","6h","24h").contains(range))
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Invalid log filter");

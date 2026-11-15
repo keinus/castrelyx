@@ -73,7 +73,9 @@ public class ConfigMetadataService {
             case "UdpInputAdapter" -> new AdapterSchema(
                     type,
                     List.of(
-                            new FieldSchema("port", "Integer", true, "Port to listen on")
+                            new FieldSchema("port", "Integer", true, "Port to listen on"),
+                            new FieldSchema("host", "String", false, "Bind address; default 0.0.0.0"),
+                            new FieldSchema("configParams", "String", false, "allowedHosts: exact sender IP/hostname array; empty accepts all")
                     )
             );
             case "TlsTcpInputAdapter" -> new AdapterSchema(
@@ -118,7 +120,7 @@ public class ConfigMetadataService {
             case "SnmpInputAdapter" -> new AdapterSchema(
                     type,
                     Arrays.asList(
-                            new FieldSchema("configParams", "String", true, "SNMP v1/v2c/v3 collector JSON configuration"),
+                            new FieldSchema("configParams", "String", true, "SNMP targets and credentials; collectionMode auto/manual, profile standard/network/system; optional oids; rediscoveryIntervalMs, maxRepetitions, maxDiscoveredOids, discoveryTimeoutMs, maxWalkRequests"),
                             new FieldSchema("timeoutMs", "Integer", false, "SNMP request timeout"),
                             new FieldSchema("queueSize", "Integer", false, "Internal event queue size"),
                             new FieldSchema("workerThreads", "Integer", false, "Concurrent polling workers")
@@ -226,6 +228,9 @@ public class ConfigMetadataService {
 
     public AdapterSchema getParserSchema(String type) {
         return switch (type) {
+            case "RFC3164SyslogParser" -> new AdapterSchema(type, List.of(
+                    new FieldSchema("param", "String", false, "Optional JSON: format=asuswrt, hostname=router hostname; blank uses RFC3164"),
+                    new FieldSchema("sourceField", "String", false, "Empty parses originalText")));
             case "GrokParser", "RegexParser" -> new AdapterSchema(
                     type,
                     Arrays.asList(

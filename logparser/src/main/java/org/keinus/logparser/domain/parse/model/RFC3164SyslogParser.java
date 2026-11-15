@@ -8,6 +8,7 @@ import org.keinus.logparser.domain.model.LogEvent;
 import org.keinus.logparser.infrastructure.util.PatternCache;
 
 public class RFC3164SyslogParser implements IParser {
+    private AsuswrtSyslogDecoder asuswrt;
     /**
      * Parser for RFC3164 (BSD syslog) formatted log messages.
      * Extracts priority, timestamp, hostname, and message body into a map.
@@ -24,11 +25,22 @@ public class RFC3164SyslogParser implements IParser {
 
     @Override
     public void init(Object param) {
-        // Nothing
+        asuswrt = null;
+        if (param != null && !param.toString().isBlank()) {
+            try {
+                var settings = new com.fasterxml.jackson.databind.ObjectMapper().readTree(param.toString());
+                if (!"asuswrt".equals(settings.path("format").asText()))
+                    throw new IllegalArgumentException("RFC3164 param.format must be asuswrt");
+                asuswrt = new AsuswrtSyslogDecoder(settings.path("hostname").asText(""));
+            } catch (java.io.IOException e) {
+                throw new IllegalArgumentException("RFC3164 param must be JSON", e);
+            }
+        }
     }
 
     @Override
     public boolean parse(LogEvent logEvent) {
+        if (asuswrt != null) return asuswrt.parse(logEvent);
         try {
             Map<String, Object> map = new LinkedHashMap<>();
             String line = logEvent.getOriginalText();

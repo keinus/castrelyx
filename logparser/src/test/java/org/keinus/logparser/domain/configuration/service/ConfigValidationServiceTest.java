@@ -21,6 +21,23 @@ import static org.mockito.Mockito.when;
 
 class ConfigValidationServiceTest {
 
+    @Test void acceptsIpAndCredentialsWithoutMibsOrOids() {
+        var entity = InputAdapterEntity.builder().type("snmp").messagetype("n")
+                .configParams("{\"targets\":[{\"host\":\"192.0.2.10\"}],\"community\":\"test\"}").build();
+        assertTrue(configValidationService.validateInputAdapter(entity).isValid());
+        entity.setConfigParams("{\"collectionMode\":\"manual\",\"targets\":[{\"host\":\"192.0.2.10\"}]}");
+        assertFalse(configValidationService.validateInputAdapter(entity).isValid());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"\"profile\":\"vendor\"", "\"collectionMode\":\"walk-all\"", "\"maxRepetitions\":0",
+            "\"maxDiscoveredOids\":20000", "\"discoveryTimeoutMs\":-1", "\"maxWalkRequests\":1.5", "\"rediscoveryIntervalMs\":0", "\"oids\":\"invalid\""})
+    void rejectsInvalidDiscoveryConfiguration(String fields) {
+        var entity = InputAdapterEntity.builder().type("snmp").messagetype("n")
+                .configParams("{\"targets\":[{\"host\":\"192.0.2.10\"}]," + fields + "}").build();
+        assertFalse(configValidationService.validateInputAdapter(entity).isValid());
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"SnmpNotificationInputAdapter", "snmp_notification"})
     void validatesNotificationUsersAndCommunityAccess(String type) {

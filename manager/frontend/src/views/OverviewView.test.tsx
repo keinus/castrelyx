@@ -50,6 +50,84 @@ describe('OverviewView', () => {
     expect(screen.getByLabelText('x86host 자산 인스펙터')).toBeInTheDocument();
   });
 
+  it('shows Syslog as the collection source for a router sending only logs', async () => {
+    const router = {
+      assetUid: 'asus',
+      name: 'ASUS TUF-AX5400',
+      assetType: 'ROUTER',
+      health: 'healthy' as const,
+      stale: false,
+      sources: { registered: true, observed: true, syslog: true },
+      metrics: {}
+    };
+    mockFetch({
+      '/api/metrics/assets?range=15m': { body: { ...assetMetrics, assets: [router] } },
+      '/api/dashboards/agent': { body: agentDashboard },
+      '/api/agent/logs?range=15m&severity=ALL&limit=200': { body: [] },
+      '/api/traffic/interfaces?range=15m': { body: [] },
+      '/api/metrics/assets/asus?range=15m&bucket=auto': { body: { ...nasDetail, asset: router, series: {} } }
+    });
+
+    render(<OverviewView summary={summary} alerts={[]} />);
+
+    const inspector = await screen.findByLabelText('ASUS TUF-AX5400 자산 인스펙터');
+    expect(within(inspector).getByText(/Syslog 수집/)).toBeInTheDocument();
+  });
+
+  it('shows the most severe reason and the number of other reasons in both layouts', async () => {
+    mockFetch({
+      '/api/metrics/assets?range=15m': { body: assetMetrics },
+      '/api/dashboards/agent': { body: agentDashboard },
+      '/api/agent/logs?range=15m&severity=ALL&limit=200': { body: [] },
+      '/api/traffic/interfaces?range=15m': { body: [] },
+      '/api/metrics/assets/nas?range=15m&bucket=auto': { body: nasDetail }
+    });
+
+    render(<OverviewView summary={summary} alerts={[]} />);
+
+    const table = await screen.findByRole('table');
+    const deviceRow = within(table).getByRole('row', { name: 'nas 리소스 상태' });
+    const deviceCard = screen.getByRole('listitem', { name: 'nas 리소스 상태' });
+    for (const device of [deviceRow, deviceCard]) {
+      expect(within(device).getByText('CPU 사용률 92.1%')).toBeInTheDocument();
+      expect(within(device).getByText('외 2건')).toBeInTheDocument();
+      expect(within(device).queryByText('방화벽 비활성 1건')).not.toBeInTheDocument();
+    }
+  });
+
+  it('shows every reason and its evidence for the selected asset', async () => {
+    mockFetch({
+      '/api/metrics/assets?range=15m': { body: assetMetrics },
+      '/api/dashboards/agent': { body: agentDashboard },
+      '/api/agent/logs?range=15m&severity=ALL&limit=200': { body: [] },
+      '/api/traffic/interfaces?range=15m': { body: [] },
+      '/api/metrics/assets/nas?range=15m&bucket=auto': { body: nasDetail },
+      '/api/metrics/assets/x86host?range=15m&bucket=auto': { body: x86hostDetail }
+    });
+
+    render(<OverviewView summary={summary} alerts={[]} />);
+
+    const nas = await screen.findByLabelText('nas 자산 인스펙터');
+    const nasEvidence = within(nas).getByRole('region', { name: '상태 판정 근거' });
+    expect(await within(nasEvidence).findByText('sshd.service')).toBeInTheDocument();
+    expect(within(nasEvidence).getAllByRole('listitem')).toHaveLength(4);
+    expect(within(nasEvidence).getByText('관측값 92.1%')).toBeInTheDocument();
+    expect(within(nasEvidence).getByText('위험 기준 90% 이상')).toBeInTheDocument();
+    expect(within(nasEvidence).getByText('방화벽 비활성')).toBeInTheDocument();
+    expect(within(nasEvidence).getByText('중요 이벤트')).toBeInTheDocument();
+    expect(within(nasEvidence).getByText('마지막 관측 2026. 7. 6. 20:59:42 KST')).toBeInTheDocument();
+
+    const delayedCard = screen.getByRole('listitem', { name: 'x86host 리소스 상태' });
+    await act(async () => fireEvent.click(within(delayedCard).getByRole('button', { name: /x86host/ })));
+    const delayed = screen.getByLabelText('x86host 자산 인스펙터');
+    const delayedEvidence = within(delayed).getByRole('region', { name: '상태 판정 근거' });
+    expect(within(delayedEvidence).getByText('수집 지연')).toBeInTheDocument();
+    expect(within(delayedEvidence).getByText('마지막 수집 후 10분 0.5초')).toBeInTheDocument();
+    expect(within(delayedEvidence).getByText('주의 기준 10분 초과')).toBeInTheDocument();
+    expect(within(delayedEvidence).getByText('마지막 수집 2026. 7. 6. 20:42:00 KST')).toBeInTheDocument();
+    expect(within(delayedEvidence).queryByText('CPU 사용률')).not.toBeInTheDocument();
+  });
+
   it('refreshes on the 30-second cadence and retains the last good matrix when refresh fails', async () => {
     let intervalHandler: TimerHandler | undefined;
     const originalSetInterval = window.setInterval.bind(window);
@@ -337,9 +415,15 @@ const assetMetrics: AssetMetricsOverview = {
       },
       signals: {
         reasons: [
-          { code: 'cpu_usage', label: 'CPU', severity: 'critical', detail: '92.1%' },
-          { code: 'firewall_disabled', label: '방화벽 비활성', severity: 'warning', detail: '1 disabled' },
-          { code: 'event_error', label: 'ERROR 이벤트', severity: 'critical', detail: '2 events' }
+          {
+            code: 'firewall_disabled', label: '방화벽 비활성', severity: 'warning', detail: '1 disabled',
+            evidence: { value: 1, threshold: 1, operator: 'gte', unit: 'count' }
+          },
+          {
+            code: 'cpu', label: 'CPU', severity: 'critical', detail: '92.1%',
+            evidence: { value: 92.1, threshold: 90, operator: 'gte', unit: '%' }
+          },
+          { code: 'event_critical', label: '중요 이벤트', severity: 'critical', detail: '2 events' }
         ],
         interfacesDown: 1,
         eventCounts: { ERROR: 2, WARNING: 1 },
@@ -374,11 +458,14 @@ const assetMetrics: AssetMetricsOverview = {
       },
       security: { openPorts: 20, failedServices: 0, firewallDisabled: 0, interfacesDown: 2 },
       signals: {
-        reasons: [{ code: 'stale', label: '수집 지연', severity: 'warning', detail: '18m' }],
+        reasons: [{
+          code: 'stale', label: '수집 지연', severity: 'warning', detail: '2026-07-06T11:42:00Z',
+          evidence: { value: 600.5, threshold: 600, operator: 'gt', unit: 'seconds' }
+        }],
         interfacesDown: 2,
         eventCounts: { WARNING: 1 },
         lastEventAt: '2026-07-06T11:30:00Z',
-        collectorFreshness: { stale: true, lastSeenAt: '2026-07-06T11:42:00Z', ageSeconds: 1080 }
+        collectorFreshness: { stale: true, lastSeenAt: '2026-07-06T11:42:00Z', ageSeconds: 600 }
       }
     },
     {
@@ -419,9 +506,22 @@ const assetMetrics: AssetMetricsOverview = {
 };
 
 const nasDetail: AssetMetricDetail = {
-  range: '1h',
+  range: '15m',
   bucket: 'auto',
-  asset: assetMetrics.assets[0],
+  asset: {
+    ...assetMetrics.assets[0],
+    signals: {
+      ...assetMetrics.assets[0].signals,
+      reasons: [
+        ...(assetMetrics.assets[0].signals?.reasons ?? []),
+        {
+          code: 'failed_service', label: '서비스 이상', severity: 'critical', detail: '1 failed',
+          evidence: { value: 1, threshold: 1, operator: 'gte', unit: 'count' },
+          observations: [{ name: 'sshd.service', observedAt: '2026-07-06T11:59:42Z' }]
+        }
+      ]
+    }
+  },
   series: {
     cpu: [
       { timestamp: '2026-07-06T11:50:00Z', value: 81 },

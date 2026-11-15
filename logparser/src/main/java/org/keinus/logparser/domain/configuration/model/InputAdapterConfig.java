@@ -129,7 +129,7 @@ public class InputAdapterConfig {
     @Description("내부 큐 최대 크기")
     private Integer queueSize;
 
-    @AdapterSpecific(adapters = {"TcpInputAdapter", "SnmpInputAdapter", "SnmpNotificationInputAdapter", "RabbitMqInputAdapter", "TlsRabbitMqInputAdapter", "TcpMtlsGzipInputAdapter", "HttpsInputAdapter", "TlsTcpInputAdapter"})
+    @AdapterSpecific(adapters = {"TcpInputAdapter", "UdpInputAdapter", "SnmpInputAdapter", "SnmpNotificationInputAdapter", "RabbitMqInputAdapter", "TlsRabbitMqInputAdapter", "TcpMtlsGzipInputAdapter", "HttpsInputAdapter", "TlsTcpInputAdapter"})
     @Description("Adapter-specific JSON configuration")
     private String configParams;
 

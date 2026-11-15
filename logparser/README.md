@@ -147,7 +147,7 @@ flowchart LR
 | `HttpInputAdapter` | `http` | `port` | HTTP 요청 전체를 원문 이벤트로 받습니다. |
 | `HttpsInputAdapter` | `https` | `port`, `configParams` | `HttpInputAdapter`와 같은 HTTP 수신을 TLS 서버 소켓으로 처리합니다. |
 | `KafkaInputAdapter` | `kafka` | `bootstrapservers`, `topicid` | Kafka topic을 consume합니다. |
-| `SnmpInputAdapter` | `snmp` | `configParams` | SNMP v1/v2c/v3 target과 OID를 GET polling합니다. |
+| `SnmpInputAdapter` | `snmp` | `configParams` | SNMP v1/v2c/v3 표준 OID·인터페이스를 WALK/GETBULK로 자동 탐색하고 GET polling합니다. |
 | `SnmpNotificationInputAdapter` | `snmp_notification` | `configParams` | v1/v2c/v3 Trap과 v2c/v3 Inform을 UDP로 수신합니다. |
 | `RabbitMqInputAdapter` | `rabbitmq` | `configParams.queue` | RabbitMQ queue를 `basicGet` 방식으로 polling합니다. `tlsEnabled=true`면 TLS 연결을 사용합니다. |
 | `TlsRabbitMqInputAdapter` | `tls_rabbitmq`, `tlsrabbitmq` | `configParams.queue` | RabbitMQ TLS 입력입니다. 포트 생략 시 `5671`을 사용합니다. |
@@ -244,7 +244,7 @@ Polling과 Trap/Inform 수신, v3 인증, 이벤트 형식과 전달 범위는 [
 
 워크벤치의 **SNMP poller → Targets → Import MIB files**에서 MIB를 업로드해 OID를 선택하고 structured transform 템플릿을 생성할 수 있습니다. 테이블 항목은 장비 인덱스를 지정하고, **Save input** 후 생성한 템플릿을 Schema Mapping에서 적용합니다.
 
-SNMP 설정은 `configParams.targets[]`와 `configParams.oids[]`가 필수입니다.
+새 SNMP 입력은 **Collection mode: auto / Collection profile: standard**입니다. IP와 인증정보만 입력하면 시스템·인터페이스·HOST-RESOURCES 항목을 자동 탐색합니다. `configParams.targets[]`가 필수이며, `oids[]`는 자동 모드에서 선택입니다. MIB 파일은 필요하지 않습니다. 기본 15분마다 재탐색하며 결과와 제한 경고는 poll 이벤트의 `discovery`에 기록합니다. 기존 OID 목록만 있는 설정은 수동 모드를 유지합니다. 아래는 기존 수동 OID 설정 예시입니다.
 
 ```json
 {
@@ -449,3 +449,6 @@ Manager는 과거 IP UID도 조회 시 기존 UID로 연결합니다. 트래픽�
 ### 헌팅 이벤트 식별과 수신 시각
 
 Canonical 이벤트 JSON에는 `event_uid`, `stored_at`, `normalization_version=security-2.0`을 기록합니다. UID는 자산·수집 경로·수집원과 Router의 원본 `event_id` 또는 Agent의 `dedup_key`로 생성합니다. Windows의 숫자 이벤트 코드는 레코드 ID로 취급하지 않습니다. 원본 키가 없으면 관측 시각·유형·정렬된 payload로 식별하며, 저장 시각은 UID 계산에서 제외합니다. 재전송은 같은 UID를 유지하고 `stored_at`은 현재 저장 시각으로 기록합니다. Manager는 이 시각으로 조회 작업 생성 이후 삽입된 이벤트를 구분합니다. 기존 데이터에는 이 메타데이터가 없을 수 있습니다. 전체 헌팅 운영 범위는 [위협 헌팅 구현과 출시 계획](../docs/threat-hunting-implementation.md)을 참고하세요.
+# ASUS Syslog
+
+ASUS 공유기의 UDP Syslog 수신 및 Manager 자산 연동은 [운영 안내](readme/asus-syslog.md)를 참고합니다.

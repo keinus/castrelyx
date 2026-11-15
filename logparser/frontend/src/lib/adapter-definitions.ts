@@ -107,8 +107,17 @@ export const TYPE_DEFS: Record<Stage, AdapterDefinition[]> = {
           max: 65535,
           tab: "connection",
         }),
+        field("host", "Bind address", "text", {
+          default: "0.0.0.0",
+          tab: "connection",
+        }),
+        field("configParams.allowedHosts", "Allowed sender addresses", "json", {
+          tab: "advanced",
+          wide: true,
+          help: 'Exact IP addresses or hostnames, for example ["192.168.50.1"]. Empty accepts all senders. UDP does not authenticate senders.',
+        }),
       ],
-      "All interfaces · 1 datagram = 1 event · maximum 1,600 bytes.",
+      "1 datagram = 1 event · maximum 65,507 bytes · optional sender allowlist.",
     ),
     def(
       "HttpInputAdapter",
@@ -175,6 +184,18 @@ export const TYPE_DEFS: Record<Stage, AdapterDefinition[]> = {
       "Poll one or more SNMP targets",
       ["polling", "targets", "authentication", "advanced"],
       [
+        field("configParams.collectionMode", "Collection mode", "select", {
+          default: "auto",
+          choices: ["auto", "manual"],
+          tab: "polling",
+          help: "Auto discovers supported standard OIDs and interface indexes using only the target and credentials. Manual polls only your OID list.",
+        }),
+        field("configParams.profile", "Collection profile", "select", {
+          default: "standard",
+          choices: ["standard", "network", "system"],
+          tab: "polling",
+          help: "Standard: system, interfaces, CPU and storage. Network: system and interfaces. System: device identity and uptime. Only readable objects are collected; no MIB upload is needed.",
+        }),
         field("configParams.version", "Default version", "select", {
           default: "2c",
           choices: ["1", "2c", "3"],
@@ -225,12 +246,65 @@ export const TYPE_DEFS: Record<Stage, AdapterDefinition[]> = {
           help: "Targets inherit the default version and credentials unless overridden. Configure shared v3 credentials in Authentication.",
         }),
         field("configParams.oids", "OIDs", "json", {
-          required: true,
           wide: true,
           tab: "targets",
           default: [{ name: "sysUpTime", oid: "1.3.6.1.2.1.1.3.0" }],
-          help: "Choose a common OID by name, or use Add OID for a custom numeric identifier. The OID list applies to every target.",
+          help: "Optional extra OIDs in auto mode; required in manual mode. Auto mode discovers interface indexes separately for each target. These explicit OIDs apply to every target.",
         }),
+        field(
+          "configParams.rediscoveryIntervalMs",
+          "Rediscovery interval",
+          "number",
+          {
+            default: 900000,
+            min: 1000,
+            max: 86400000,
+            unit: "ms",
+            tab: "advanced",
+            help: "Refresh supported objects and added/removed interfaces. Discovery also runs at startup and after a missing instance.",
+          },
+        ),
+        field("configParams.maxRepetitions", "Bulk repetitions", "number", {
+          default: 25,
+          min: 1,
+          max: 100,
+          tab: "advanced",
+        }),
+        field(
+          "configParams.maxDiscoveredOids",
+          "Maximum discovered OIDs",
+          "number",
+          {
+            default: 4096,
+            min: 1,
+            max: 16384,
+            tab: "advanced",
+          },
+        ),
+        field(
+          "configParams.discoveryTimeoutMs",
+          "Discovery time budget",
+          "number",
+          {
+            default: 30000,
+            min: 100,
+            max: 300000,
+            unit: "ms",
+            tab: "advanced",
+            help: "Per target: bounds discovery and, separately, each automatic polling cycle. Limit hits are reported in events.",
+          },
+        ),
+        field(
+          "configParams.maxWalkRequests",
+          "Maximum walk requests",
+          "number",
+          {
+            default: 256,
+            min: 1,
+            max: 4096,
+            tab: "advanced",
+          },
+        ),
         ...snmpSecurityFields.map(([key, label, choices]) =>
           field(
             `configParams.${key}`,
@@ -1025,6 +1099,15 @@ function parserDef(
         "textarea",
         { required: true, wide: true, tab: "pattern" },
       ),
+    );
+  }
+  if (type === "RFC3164SyslogParser") {
+    fields.push(
+      field("param", "ASUS syslog options", "textarea", {
+        tab: "advanced",
+        wide: true,
+        help: 'Optional JSON: {"format":"asuswrt","hostname":"TUF-AX5400"}. Blank uses standard RFC3164. ASUS mode also accepts hostname-less logs and preserves unparsed messages.',
+      }),
     );
   }
   return def(

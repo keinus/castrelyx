@@ -13,7 +13,7 @@ flowchart LR
     Http["HttpInputAdapter"]
     Https["HttpsInputAdapter"]
     KafkaIn["KafkaInputAdapter"]
-    Snmp["SnmpInputAdapter: GET"]
+    Snmp["SnmpInputAdapter: WALK / GETBULK discovery + GET"]
     Notifications["SnmpNotificationInputAdapter: Trap / Inform"]
     Rabbit["RabbitMqInputAdapter"]
     TlsRabbit["TlsRabbitMqInputAdapter"]
@@ -141,7 +141,20 @@ flowchart LR
 
 ## Mermaid: SNMP Notification Intake
 
-SNMP Poller의 MIB 가져오기 흐름은 다음과 같습니다. Trap/Inform 수신과 별개의 설정 보조 기능입니다.
+SNMP Poller는 MIB 없이 표준 프로필을 자동 구성합니다. 탐색 목록은 장비별 런타임 캐시이며 입력 DB의 명시적 OID 목록을 덮어쓰지 않습니다.
+
+```mermaid
+flowchart LR
+  Target["IP + credentials"] --> Profile["Standard / network / system profile"]
+  Profile --> Walk["v1 GETNEXT / v2c,v3 GETBULK WALK"]
+  Walk --> Cache["Per-target supported OIDs + instance indexes"]
+  Cache --> Get["Bounded batched GET polling"]
+  Get --> Event["metrics + discovery interfaces / warnings"]
+  Cache --> Refresh["Periodic rediscovery / missing instance"]
+  Refresh --> Walk
+```
+
+선택 기능인 MIB 가져오기 흐름은 다음과 같습니다. Trap/Inform 수신과 별개의 설정 보조 기능입니다.
 
 ```mermaid
 flowchart LR
@@ -184,3 +197,7 @@ flowchart LR
 ```
 
 OID 단위 변환·CPU 계산·공통 labels 생성은 structured 단계의 책임입니다. ClickHouse 출력은 정규화된 레코드의 배치 저장·재시도만 수행합니다. Manager 조회는 과거 주소 UID를 기존 자산으로 연결하고, 수집원별 변화율 계산 후 대표 수집원을 선택합니다.
+# ASUS Syslog 경로
+
+`TUF-AX5400 → UdpInputAdapter (송신 IP 제한) → RFC3164SyslogParser (format=asuswrt) → structured SYSLOG → ClickHouse → Manager 자산 로그`.
+상세 설정은 [ASUS Syslog 운영 안내](asus-syslog.md)를 참고합니다.

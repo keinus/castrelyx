@@ -35,6 +35,7 @@ import type {
   AssetMetricDetail,
   AssetMetricSummary,
   AssetMetricsOverview,
+  AssetStatusReason,
   DashboardSummary,
   InterfaceTraffic
 } from '../lib/types';
@@ -68,10 +69,27 @@ type LoadResult<T> = {
 type PriorityRow = {
   asset: AssetMetricSummary;
   severity: Severity;
+  reasons: AssetStatusReason[];
   signals: string[];
   actionable: boolean;
   ageSeconds: number;
 };
+
+const assetInspectorId = 'operations-asset-inspector';
+const missingStatusReason = '판정 사유를 확인할 수 없습니다.';
+const statusReasonLabels = new Map([
+  ['cpu', 'CPU 사용률'],
+  ['memory', 'RAM 사용률'],
+  ['disk', '디스크 용량 사용률'],
+  ['disk_io', 'Disk I/O 사용률'],
+  ['load', '시스템 부하'],
+  ['temperature', '온도'],
+  ['failed_service', '서비스 실패']
+]);
+const statusReasonSeverities = new Map([
+  ['critical', { rank: 2, label: '위험' }],
+  ['warning', { rank: 1, label: '주의' }]
+]);
 
 const REQUEST_TIMEOUT_MS = 5000;
 const REFRESH_MS = 30_000;
@@ -239,8 +257,11 @@ export function OverviewView({
     }
     return managedAssets.find((asset) => asset.assetUid === selectedAssetUid) ?? managedAssets[0] ?? null;
   }, [managedAssets, resourceRows, selectedAssetUid]);
-  const selectedRow = selectedAsset ? buildPriorityRow(selectedAsset) : null;
   const selectedDetail = detail?.asset.assetUid === selectedAsset?.assetUid ? detail : null;
+  const inspectedAsset = selectedDetail?.range === range && Array.isArray(selectedDetail.asset.signals?.reasons)
+    ? selectedDetail.asset
+    : selectedAsset;
+  const selectedRow = inspectedAsset ? buildPriorityRow(inspectedAsset) : null;
 
   useEffect(() => {
     if (!selectedAsset) {
@@ -367,7 +388,7 @@ export function OverviewView({
         />
         <div className="ar-resource-lower-grid">
           <Inspector
-            asset={selectedAsset}
+            asset={inspectedAsset}
             row={selectedRow}
             detail={selectedDetail}
             recentEvents={selectedEvents}
@@ -514,6 +535,7 @@ function FleetResourceMatrix({
                         <button
                           className="ar-resource-asset-button"
                           type="button"
+                          aria-controls={assetInspectorId}
                           aria-pressed={selected}
                           onClick={() => onSelect(row.asset.assetUid)}
                         >
@@ -522,7 +544,7 @@ function FleetResourceMatrix({
                           <small>{row.asset.assetType} · {row.asset.location ?? '위치 미지정'}</small>
                         </button>
                       </td>
-                      <td><ResourceHealth asset={row.asset} /></td>
+                      <td><ResourceStatus row={row} /></td>
                       <td><ResourcePercent assetName={row.asset.name} label="CPU" value={row.asset.metrics.cpuUsagePct} /></td>
                       <td><ResourcePercent assetName={row.asset.name} label="RAM" value={row.asset.metrics.memoryUsagePct} /></td>
                       <td><DiskIoResource asset={row.asset} /></td>
@@ -546,11 +568,11 @@ function FleetResourceMatrix({
                   aria-label={`${row.asset.name} 리소스 상태`}
                 >
                   <header className="ar-resource-mobile-card-header">
-                    <button type="button" aria-pressed={selected} onClick={() => onSelect(row.asset.assetUid)}>
+                    <button type="button" aria-controls={assetInspectorId} aria-pressed={selected} onClick={() => onSelect(row.asset.assetUid)}>
                       <strong>{row.asset.name}</strong>
                       <span>{row.asset.managementIp ?? row.asset.assetUid}</span>
                     </button>
-                    <ResourceHealth asset={row.asset} />
+                    <ResourceStatus row={row} />
                   </header>
                   <div className="ar-resource-mobile-card-grid">
                     <section><h4>CPU</h4><ResourcePercent assetName={row.asset.name} label="CPU" value={row.asset.metrics.cpuUsagePct} /></section>
@@ -595,13 +617,39 @@ function SortableResourceHeader({
   );
 }
 
-function ResourceHealth({ asset }: { asset: AssetMetricSummary }) {
+function ResourceStatus({ row }: { row: PriorityRow }) {
+  const { asset, reasons } = row;
+  if (asset.sources.observed !== true) {
+    return <ResourceHealth asset={asset} />;
+  }
+
+  const [reason] = reasons;
+  const otherReasons = reasons.length - 1;
+  const summary = reason ? statusReasonSummary(reason) : hasUnexplainedStatus(row) ? missingStatusReason : null;
+  return (
+    <div className="ar-resource-status">
+      <ResourceHealth asset={asset} showCollectionDelay={!reasons.some((item) => item.code === 'stale')} />
+      {summary ? (
+        <span className="ar-resource-status-reason">
+          <span>{summary}</span>
+          {otherReasons > 0 ? <small>외 {otherReasons}건</small> : null}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function ResourceHealth({ asset, showCollectionDelay = true }: {
+  asset: AssetMetricSummary;
+  showCollectionDelay?: boolean;
+}) {
+  const collectionDelayed = asset.stale && showCollectionDelay;
   const label = asset.sources.observed !== true
     ? '미수집'
     : asset.health === 'critical'
-      ? asset.stale ? '위험 · 수집 지연' : '위험'
+      ? collectionDelayed ? '위험 · 수집 지연' : '위험'
       : asset.health === 'warning'
-        ? asset.stale ? '주의 · 수집 지연' : '주의'
+        ? collectionDelayed ? '주의 · 수집 지연' : '주의'
         : asset.stale
           ? '수집 지연'
         : asset.health === 'healthy'
@@ -711,7 +759,7 @@ function Inspector({
 }) {
   if (!asset || !row) {
     return (
-      <aside className="ar-panel ar-inspector ar-resource-detail ar-inspector-empty">
+      <aside id={assetInspectorId} className="ar-panel ar-inspector ar-resource-detail ar-inspector-empty">
         <CheckCircle2 size={32} aria-hidden="true" />
         <strong>표시할 자산이 없습니다.</strong>
         <span>자산을 등록하거나 수집 연결을 확인하세요.</span>
@@ -732,16 +780,21 @@ function Inspector({
   const networkInPoints = detail?.series.network?.map((point) => safeNumber(point.inBps)) ?? [];
   const networkOutPoints = detail?.series.network?.map((point) => safeNumber(point.outBps)) ?? [];
   const metrics = detail?.asset.metrics ?? asset.metrics;
+  const collectionLabel = asset.sources.syslog && !asset.sources.agent ? 'Syslog 수집' : 'Agent 수집';
 
   return (
-    <aside className={`ar-panel ar-inspector ar-resource-detail ${row.severity.toLowerCase()}`} aria-label={`${asset.name} 자산 인스펙터`}>
+    <aside id={assetInspectorId} className={`ar-panel ar-inspector ar-resource-detail ${row.severity.toLowerCase()}`} aria-label={`${asset.name} 자산 인스펙터`}>
       <div className="ar-drawer-handle" aria-hidden="true" />
       <div className="ar-panel-heading ar-inspector-heading"><h3>자산 인스펙터</h3><span><i aria-hidden="true" /> Live</span></div>
       <div className="ar-inspector-identity">
         <span className="ar-inspector-shield"><Server size={29} strokeWidth={1.7} aria-hidden="true" /></span>
-        <div><strong>{asset.name}</strong><span>IP {asset.managementIp ?? '-'}</span><small>Agent 수집 <i aria-hidden="true" /> {asset.stale ? 'Delayed' : 'Live'} (30s)</small></div>
+        <div>
+          <strong>{asset.name}</strong><span>IP {asset.managementIp ?? '-'}</span>
+          <small>{collectionLabel} <i aria-hidden="true" /> {asset.stale ? 'Delayed' : 'Live'} (30s)</small>
+        </div>
         <div className="ar-inspector-severity"><span>{formatAge(asset.lastSeenAt)}</span><strong>{acknowledged ? '확인됨' : <ResourceHealth asset={asset} />}</strong></div>
       </div>
+      <AssetStatusEvidence row={row} />
       <div className="ar-metric-grid">
         <Metric label="CPU" value={metrics.cpuUsagePct} />
         <Metric label="MEM" value={metrics.memoryUsagePct} />
@@ -791,6 +844,53 @@ function Inspector({
         <button className="ar-secondary-action" type="button" disabled={acknowledged} onClick={onAcknowledge}><UserPlus size={19} aria-hidden="true" /> {acknowledged ? '확인됨' : '확인/할당'}</button>
       </div>
     </aside>
+  );
+}
+
+function AssetStatusEvidence({ row }: { row: PriorityRow }) {
+  if (row.asset.sources.observed !== true || (row.reasons.length === 0 && !hasUnexplainedStatus(row))) {
+    return null;
+  }
+
+  return (
+    <section className="ar-inspector-section ar-status-evidence" aria-labelledby="operations-status-evidence-title">
+      <div className="ar-section-title"><h4 id="operations-status-evidence-title">상태 판정 근거</h4></div>
+      {row.reasons.length ? (
+        <ul role="list">
+          {row.reasons.map((reason, index) => {
+            const { evidence } = reason;
+            const severity = reason.severity?.toLowerCase() ?? '';
+            const level = statusReasonSeverities.get(severity)?.label;
+            const observed = statusReasonValue(reason);
+            const lastSeen = reason.code === 'stale'
+              ? row.asset.signals?.collectorFreshness?.lastSeenAt ?? row.asset.lastSeenAt
+              : null;
+            const criterion = evidence ? formatStatusEvidenceValue(evidence.threshold, evidence.unit) : null;
+            return (
+              <li key={reason.code ?? index}>
+                <div className="ar-status-evidence-reason">
+                  <strong>{statusReasonLabel(reason)}</strong>
+                  {level ? <span className={`ar-resource-health ${severity}`}>{level}</span> : null}
+                </div>
+                <div className="ar-status-evidence-values">
+                  {observed ? <span>{reason.code === 'stale' ? '마지막 수집 후' : '관측값'} {observed}</span> : null}
+                  {criterion && evidence ? <span>{level ? `${level} ` : ''}기준 {criterion} {evidence.operator === 'gt' ? '초과' : '이상'}</span> : null}
+                  {lastSeen ? <time dateTime={lastSeen}>마지막 수집 {formatObservationTime(lastSeen)}</time> : null}
+                </div>
+                {reason.observations?.map((observation, observationIndex) => (
+                  <div className="ar-status-evidence-values" key={observationIndex}>
+                    {observation.name ? <span>{observation.name}</span> : null}
+                    {observation.observedAt ? (
+                      <time dateTime={observation.observedAt}>마지막 관측 {formatObservationTime(observation.observedAt)}</time>
+                    ) : null}
+                  </div>
+                ))}
+              </li>
+            );
+          })}
+        </ul>
+      ) : <p className="ar-inline-empty">{missingStatusReason}</p>}
+    </section>
   );
 }
 
@@ -1036,7 +1136,10 @@ function buildManagedAssets(metricAssets: AssetMetricSummary[], registeredAssets
 }
 
 function buildPriorityRow(asset: AssetMetricSummary): PriorityRow {
-  const reasons = asset.signals?.reasons ?? [];
+  const reasons = [...(asset.signals?.reasons ?? [])].sort((left, right) =>
+    (statusReasonSeverities.get(right.severity?.toLowerCase() ?? '')?.rank ?? 0)
+    - (statusReasonSeverities.get(left.severity?.toLowerCase() ?? '')?.rank ?? 0)
+  );
   const critical = asset.health === 'critical' || reasons.some((reason) => reason.severity === 'critical');
   const high = Boolean(asset.stale)
     || safeNumber(asset.security?.failedServices) > 0
@@ -1047,7 +1150,7 @@ function buildPriorityRow(asset: AssetMetricSummary): PriorityRow {
     + safeNumber(asset.security?.interfacesDown)
     + safeNumber(asset.security?.securityEvents);
   const severity: Severity = critical ? 'CRITICAL' : high ? 'HIGH' : 'MEDIUM';
-  const signals = reasons.map((reason) => [reason.label, reason.detail].filter(Boolean).join(' · '));
+  const signals = reasons.map((reason) => [reason.label, reason.detail, statusReasonSummary(reason)].filter(Boolean).join(' · '));
   if (signals.length === 0 && securityCount > 0) {
     signals.push(`보안·운영 신호 ${securityCount}건`);
   }
@@ -1060,10 +1163,42 @@ function buildPriorityRow(asset: AssetMetricSummary): PriorityRow {
   return {
     asset,
     severity,
+    reasons,
     signals,
     actionable: critical || high || asset.health === 'warning' || reasons.length > 0 || securityCount > 0,
     ageSeconds: ageSeconds(asset.lastSeenAt)
   };
+}
+
+function hasUnexplainedStatus({ asset, reasons }: PriorityRow) {
+  return reasons.length === 0 && asset.sources.observed === true
+    && (asset.health === 'warning' || asset.health === 'critical' || asset.stale === true);
+}
+
+function statusReasonLabel(reason: AssetStatusReason) {
+  return statusReasonLabels.get(reason.code ?? '') ?? (reason.label?.trim() || '판정 사유');
+}
+
+function statusReasonSummary(reason: AssetStatusReason) {
+  return [statusReasonLabel(reason), statusReasonValue(reason, true)].filter(Boolean).join(' ');
+}
+
+function statusReasonValue(reason: AssetStatusReason, compact = false) {
+  if (reason.evidence) {
+    return formatStatusEvidenceValue(reason.evidence.value, reason.evidence.unit, compact);
+  }
+  return reason.code === 'stale' ? null : reason.detail?.trim();
+}
+
+function formatStatusEvidenceValue(value: number, unit: string, compact = false) {
+  if (!Number.isFinite(value)) {
+    return null;
+  }
+  if (unit === 'seconds') {
+    return compact ? formatDuration(Math.floor(value)) : formatAssessmentDuration(value);
+  }
+  const suffix = unit === 'count' ? '건' : unit === 'C' ? '°C' : unit;
+  return `${value.toLocaleString('ko-KR', { maximumFractionDigits: compact ? 1 : 3 })}${suffix}`;
 }
 
 function buildCoverage(assets: AssetMetricSummary[], events: AgentLogEvent[]) {
@@ -1156,13 +1291,34 @@ function formatAge(value?: string | null) {
   if (!Number.isFinite(seconds) || seconds === Number.MAX_SAFE_INTEGER) {
     return '-';
   }
+  return `${formatDuration(seconds)} 전`;
+}
+
+function formatDuration(seconds: number) {
   if (seconds < 60) {
-    return `${seconds}초 전`;
+    return `${seconds}초`;
   }
   if (seconds < 3600) {
-    return `${Math.floor(seconds / 60)}분 전`;
+    return `${Math.floor(seconds / 60)}분`;
   }
-  return `${Math.floor(seconds / 3600)}시간 전`;
+  return `${Math.floor(seconds / 3600)}시간`;
+}
+
+function formatAssessmentDuration(ageSeconds: number) {
+  const hours = Math.floor(ageSeconds / 3600);
+  const minutes = Math.floor(ageSeconds / 60) % 60;
+  const remainder = ageSeconds % 60;
+  const seconds = remainder < 1 ? Math.round(remainder * 10) / 10 : Math.floor(remainder);
+  const parts = [];
+  if (hours > 0) parts.push(`${hours}시간`);
+  if (minutes > 0) parts.push(`${minutes}분`);
+  if (remainder > 0) parts.push(seconds > 0 ? `${seconds}초` : '0.1초 미만');
+  return parts.join(' ') || '0초';
+}
+
+function formatObservationTime(value: string) {
+  const day = new Date(value).toLocaleDateString('ko-KR', { timeZone: 'Asia/Seoul' });
+  return `${day} ${formatTime(value)}`;
 }
 
 function formatTime(value?: string | null) {

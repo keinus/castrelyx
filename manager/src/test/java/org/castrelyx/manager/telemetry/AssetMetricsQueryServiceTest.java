@@ -3,9 +3,13 @@ package org.castrelyx.manager.telemetry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 import org.castrelyx.manager.asset.Asset;
@@ -15,6 +19,9 @@ import org.castrelyx.manager.config.ManagerProperties;
 import org.castrelyx.manager.telemetry.ClickHouseClient.DiskIo;
 import org.castrelyx.manager.telemetry.ClickHouseClient.MetricSample;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.client.ExpectedCount;
+import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
 
 class AssetMetricsQueryServiceTest {
@@ -82,6 +89,27 @@ class AssetMetricsQueryServiceTest {
             "firewall_disabled",
             "interface_down",
             "event_critical");
+    List<Map<String, Object>> reasons = list(signals.get("reasons")).stream()
+        .map(AssetMetricsQueryServiceTest::map).toList();
+    assertThat(reasons).filteredOn(reason -> "cpu".equals(reason.get("code"))).singleElement()
+        .satisfies(reason -> assertThat(map(reason.get("evidence")))
+            .containsEntry("value", 91.0).containsEntry("threshold", 90.0)
+            .containsEntry("operator", "gte").containsEntry("unit", "%"));
+    assertThat(reasons).filteredOn(reason -> "disk_io".equals(reason.get("code"))).singleElement()
+        .satisfies(reason -> assertThat(map(reason.get("evidence")))
+            .containsEntry("value", 87.5).containsEntry("threshold", 80.0));
+    assertThat(reasons).filteredOn(reason -> "stale".equals(reason.get("code"))).singleElement()
+        .satisfies(reason -> assertThat(map(reason.get("evidence")))
+            .containsEntry("threshold", 600L).containsEntry("operator", "gt").containsEntry("unit", "seconds"));
+    assertThat(reasons).filteredOn(reason -> "failed_service".equals(reason.get("code"))).singleElement()
+        .satisfies(reason -> {
+          assertThat(map(reason.get("evidence")))
+              .containsEntry("value", 1L).containsEntry("threshold", 1L)
+              .containsEntry("operator", "gte").containsEntry("unit", "count");
+          assertThat(list(reason.get("observations"))).singleElement()
+              .satisfies(observation -> assertThat(map(observation))
+                  .containsEntry("name", "nginx.service").containsEntry("observedAt", OBSERVED_AT.toString()));
+        });
     assertThat(row).containsEntry("health", "critical");
 
     Map<String, Object> detail = service.detail("nas", "1h", "auto");
@@ -116,6 +144,54 @@ class AssetMetricsQueryServiceTest {
         .satisfies(interfaceState -> assertThat(map(interfaceState)).containsEntry("operStatus", "down"));
   }
 
+  @Test
+  void usesLatestStoredSyslogForRouterFreshness() {
+    Instant recent = Instant.now().minusSeconds(30).truncatedTo(ChronoUnit.MILLIS);
+    Instant delayed = recent.minus(Duration.ofDays(2));
+    Instant registeredAt = recent.minus(Duration.ofDays(7));
+    AssetService assets = mock(AssetService.class);
+    when(assets.listAssets()).thenReturn(List.of(
+        new Asset(1, "router-live", "Live router", AssetType.ROUTER, "192.0.2.1",
+            null, null, "active", registeredAt, registeredAt),
+        new Asset(2, "router-delayed", "Delayed router", AssetType.ROUTER, "192.0.2.2",
+            null, null, "active", registeredAt, registeredAt)));
+
+    String liveRow = """
+        {"asset_uid":"router-live","last_seen_at":"%s"}
+        """.formatted(ClickHouseClient.formatDateTime64(recent));
+    String delayedRow = """
+        {"asset_uid":"router-delayed","last_seen_at":"%s"}
+        """.formatted(ClickHouseClient.formatDateTime64(delayed));
+    RestClient.Builder builder = RestClient.builder();
+    MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+    server.expect(ExpectedCount.manyTimes(), request -> {}).andRespond(request -> {
+      String sql = URLDecoder.decode(request.getURI().getRawQuery(), StandardCharsets.UTF_8);
+      String rows = "";
+      if (sql.contains("source_type = 'SYSLOG'") && sql.contains("GROUP BY asset_uid")) {
+        rows = sql.contains("asset_uid = 'router-live'") ? liveRow : liveRow + delayedRow;
+      }
+      return withSuccess(rows, MediaType.TEXT_PLAIN).createResponse(request);
+    });
+    var client = new ClickHouseClient(new ManagerProperties("test", "http://localhost:8780",
+        new ManagerProperties.ClickHouse("http://localhost:18123", "castrelyx", "default", "", "unused")), builder);
+    var service = new AssetMetricsQueryService(assets, client);
+
+    Map<String, Object> overview = service.overview("15m");
+    assertThat(map(overview.get("summary"))).containsEntry("observedAssets", 2L).containsEntry("staleAssets", 1L);
+    assertThat(list(overview.get("assets")).stream().map(AssetMetricsQueryServiceTest::map))
+        .anySatisfy(row -> assertThat(row).containsEntry("assetUid", "router-delayed")
+            .containsEntry("lastSeenAt", delayed.toString()).containsEntry("stale", true))
+        .anySatisfy(row -> assertThat(row).containsEntry("assetUid", "router-live")
+            .containsEntry("lastSeenAt", recent.toString()).containsEntry("stale", false));
+
+    Map<String, Object> detail = map(service.detail("router-live", "15m", "auto").get("asset"));
+    assertThat(detail).containsEntry("lastSeenAt", recent.toString()).containsEntry("stale", false);
+    assertThat(map(detail.get("sources")))
+        .containsEntry("syslog", true).containsEntry("observed", true).containsEntry("agent", false);
+    assertThat(map(detail.get("metrics"))).containsEntry("cpuUsagePct", null).containsEntry("memoryUsagePct", null);
+    server.verify();
+  }
+
   @SuppressWarnings("unchecked")
   private static Map<String, Object> map(Object value) {
     return (Map<String, Object>) value;
@@ -142,6 +218,11 @@ class AssetMetricsQueryServiceTest {
     @Override
     public List<MetricSample> queryLatestMetricSamples(String range, String assetUid) {
       return latestSamples();
+    }
+
+    @Override
+    Map<String, Instant> queryLatestSyslogObservations(String assetUid) {
+      return Map.of();
     }
 
     @Override
@@ -208,7 +289,8 @@ class AssetMetricsQueryServiceTest {
               "services", List.of(Map.of(
                   "assetUid", "nas",
                   "name", "nginx.service",
-                  "status", "failed")),
+                  "status", "failed",
+                  "observedAt", OBSERVED_AT.toString())),
               "firewalls", List.of(Map.of(
                   "assetUid", "nas",
                   "backend", "ufw",

@@ -29,6 +29,8 @@ import type {
   RemoteAccessSession,
   SnmpDashboard
 } from './types';
+import type { NetworkTopology } from './networkTopology';
+import type { LogicalSource, LogicalTopology } from './logicalTopology';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -99,6 +101,8 @@ export const api = {
     }),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
   overview: () => request<DashboardSummary>('/api/dashboards/overview'),
+  topology: () => request<NetworkTopology>('/api/topology'),
+  logicalTopology: (source: LogicalSource) => request<LogicalTopology>(`/api/topology/logical${source === 'zeek' ? '' : `?source=${source}`}`),
   agentDashboard: () => request<AgentDashboard>('/api/dashboards/agent'),
   agentLogs: (range = '1h', severity = 'ALL', limit = 300, assetUid?: string, family = 'ALL', query = '') => {
     const params = new URLSearchParams({ range, severity, family, query, limit: String(limit) });
@@ -115,6 +119,11 @@ export const api = {
     const params = new URLSearchParams({ range, severity, family, query, offset: String(offset), limit: String(limit) });
     return request<AssetLogPage>(`/api/assets/by-uid/${encodeURIComponent(assetUid)}/logs?${params.toString()}`);
   },
+  asuswrtInventory: <T,>(assetUid: string, section: string, offset: number, signal?: AbortSignal) =>
+    request<{ observedAt: string | null; data: T }>(
+      `/api/assets/by-uid/${encodeURIComponent(assetUid)}/asuswrt/${encodeURIComponent(section)}${offset ? `?offset=${offset}` : ''}`,
+      { signal }
+    ),
   snmpDashboard: () => request<SnmpDashboard>('/api/dashboards/snmp'),
   snmpTargets: () => request<SnmpTarget[]>('/api/snmp/targets'),
   createSnmpTarget: (payload: SnmpTargetInput) => request<SnmpTarget>('/api/snmp/targets', { method: 'POST', body: JSON.stringify(payload) }),

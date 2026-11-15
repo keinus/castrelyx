@@ -5,7 +5,12 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -28,8 +33,9 @@ import org.keinus.logparser.domain.model.LogEvent;
  */
 @Slf4j
 public class UdpInputAdapter extends InputAdapter {
-	private static final int MAX_PACKET_SIZE = 1600; 
+	private static final int MAX_PACKET_SIZE = 65507;
 	private DatagramSocket serverSocket = null;
+	private final Set<InetAddress> allowedHosts;
 	private final byte[] receiveBuffer = new byte[MAX_PACKET_SIZE];
 	private final DatagramPacket receivePacket = new DatagramPacket(receiveBuffer, receiveBuffer.length);
 
@@ -40,9 +46,11 @@ public class UdpInputAdapter extends InputAdapter {
 			throw new IllegalArgumentException("Port is required for UDP Input Adapter");
 		}
 		int port = config.getPort();
+		allowedHosts = readAllowedHosts(config.getConfigParams());
 		try {
-			serverSocket = new DatagramSocket(port);
-			serverSocket.setSoTimeout(5000);
+			String host = config.getHost() == null || config.getHost().isBlank() ? "0.0.0.0" : config.getHost();
+			serverSocket = new DatagramSocket(new InetSocketAddress(host, port));
+			serverSocket.setSoTimeout(config.getTimeoutMs() == null ? 5000 : config.getTimeoutMs());
 			log.info("UDP Input Adapter started at port {}", port);
 		} catch (SocketException e) {
 			log.error("Failed to initialize UDP socket on port {}: {}", port, e.getMessage(), e);
@@ -58,6 +66,7 @@ public class UdpInputAdapter extends InputAdapter {
 		try {
 			receivePacket.setLength(receiveBuffer.length);
 			serverSocket.receive(receivePacket);
+			if (!allowedHosts.isEmpty() && !allowedHosts.contains(receivePacket.getAddress())) return null;
 			int actualLength = receivePacket.getLength();
 			if (actualLength > MAX_PACKET_SIZE) {
 				throw new SecurityException("패킷 크기가 제한을 초과했습니다");
@@ -65,7 +74,7 @@ public class UdpInputAdapter extends InputAdapter {
 
 			String payload = new String(receiveBuffer, 0, actualLength, StandardCharsets.UTF_8);
 
-			String host = receivePacket.getAddress().toString();
+			String host = receivePacket.getAddress().getHostAddress();
 			return createLogEvent(payload, host);
 		} catch (SocketTimeoutException e) {
 			return null;
@@ -79,6 +88,22 @@ public class UdpInputAdapter extends InputAdapter {
 			log.warn("Failed to receive UDP packet: {}", e.getMessage());
 		}
 		return null;
+	}
+
+	public static Set<InetAddress> readAllowedHosts(String params) throws IOException {
+		if (params == null || params.isBlank()) return Set.of();
+		var root = new ObjectMapper().readTree(params);
+		if (root == null || !root.isObject()) throw new IllegalArgumentException("UDP configParams must be an object");
+		var hosts = root.path("allowedHosts");
+		if (hosts.isMissingNode()) return Set.of();
+		if (!hosts.isArray()) throw new IllegalArgumentException("UDP allowedHosts must be an array");
+		Set<InetAddress> addresses = new HashSet<>();
+		for (var host : hosts) {
+			if (!host.isTextual() || host.asText().isBlank() || host.asText().contains("/"))
+				throw new IllegalArgumentException("UDP allowedHosts entries must be exact IP addresses or hostnames");
+			addresses.addAll(java.util.List.of(InetAddress.getAllByName(host.asText())));
+		}
+		return Set.copyOf(addresses);
 	}
 
 	@Override

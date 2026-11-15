@@ -1,0 +1,94 @@
+{
+  "status": "active-listening-network-verified",
+  "receiver": {
+    "host": "192.168.50.21",
+    "listenHost": "0.0.0.0",
+    "port": 162,
+    "transport": "UDP",
+    "containerListenVerified": true,
+    "receiverEngineId": "8000137001ac140005bf5e29db"
+  },
+  "sender": {
+    "host": "192.168.50.22",
+    "confirmedByUser": false,
+    "engineId": "80001f88808dc5d7719934c16a00000000",
+    "engineIdSource": "Unauthenticated SNMPv3 engine discovery against the existing NAS agent on UDP 161; the Trap sender must use this same engine ID.",
+    "selectionBasis": "Existing NAS associated with the approved authentication",
+    "actualTrapEngineIdVerified": false
+  },
+  "authentication": {
+    "confirmedByUser": true,
+    "version": "3",
+    "securityName": "keinus",
+    "securityLevel": "authPriv",
+    "authProtocol": "SHA256",
+    "privProtocol": "AES128",
+    "authPassphraseEnv": "SNMP22_AUTH_PASSPHRASE",
+    "privPassphraseEnv": "SNMP22_PRIV_PASSPHRASE",
+    "secretFile": "/etc/castrelyx/snmp22/runtime.env",
+    "secretValuesRecorded": false,
+    "confirmation": "2026-10-24: user instructed to use existing authentication"
+  },
+  "pipeline": {
+    "messageType": "snmp-trap-server22",
+    "inputType": "SnmpNotificationInputAdapter",
+    "parserType": "JsonParser",
+    "outputType": "ClickHouseOutputAdapter",
+    "database": "castrelyx",
+    "rawTable": "castrelyx_snmp_events",
+    "writeTelemetryTables": true,
+    "outputId": 5,
+    "parserId": 4,
+    "inputId": 4
+  },
+  "applied": {
+    "input": true,
+    "parser": true,
+    "output": true,
+    "udpPort": true
+  },
+  "verification": {
+    "actualTrapReceived": false,
+    "firewallVerified": false,
+    "checkedAt": "2026-10-24T12:31:59.9230491+09:00",
+    "pipelineStatus": "RUNNING",
+    "pipelineValidationPassed": true,
+    "inputThreadAlive": true,
+    "socketEvidence": "After container recreation, host ss -lun shows UDP 0.0.0.0:162 and [::]:162; Docker port binding verified by the deployment script.",
+    "outputSentCount": 0,
+    "outputFailedCount": 0,
+    "gradleTest": "gradlew.bat test: BUILD SUCCESSFUL; all tasks UP-TO-DATE (no test rerun)",
+    "udpReachability": {
+      "verified": true,
+      "sourceHost": "192.168.50.113",
+      "destination": "192.168.50.21:162/UDP",
+      "method": "SNMPv3 engine discovery with matching response message ID",
+      "receiverEngineId": "8000137001ac140005bf5e29db",
+      "authenticatedTrapSent": false
+    },
+    "firewallNote": "Firewall rules were not separately audited; end-to-end UDP request/response succeeded from 192.168.50.113.",
+    "existingPipelinesHealthy": true
+  },
+  "updatedAt": "2026-10-24T12:31:59.9315897+09:00",
+  "deployment": {
+    "completedAt": "2026-10-24T12:31:59.9260234+09:00",
+    "server": "192.168.50.21",
+    "composeFile": "/home/keinus/castrelyx/docker-compose.yml",
+    "backupDirectory": "/home/keinus/castrelyx/.codex-backups/snmp-trap-network-20261024T033017Z",
+    "publishedPort": "162:162/udp",
+    "recreatedService": "logparser",
+    "newImageBuilt": false,
+    "sudoPasswordPersisted": false
+  },
+  "senderSetup": {
+    "destination": "192.168.50.21:162/UDP",
+    "allowedSender": "192.168.50.22",
+    "securityName": "keinus",
+    "securityLevel": "authPriv",
+    "authProtocol": "SHA256",
+    "privProtocol": "AES128",
+    "expectedSenderEngineId": "80001f88808dc5d7719934c16a00000000",
+    "senderConfigurationChanged": false,
+    "actualTrapReceived": false
+  }
+}

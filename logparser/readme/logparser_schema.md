@@ -98,7 +98,7 @@ REST 설정에는 canonical type 사용을 권장합니다.
 | `type` | String | 예 | 위 canonical type 권장 | factory 선택 |
 | `messagetype` | String | 예 | nonblank | 파이프라인 연결 key |
 | `enabled` | Boolean | 아니오 | entity 기본 `true` | 런타임 등록 여부 |
-| `host` | String | adapter별 | base source host 기본 `localhost` | RabbitMQ 접속 host에 사용. 일반 TCP/UDP/HTTP listener의 bind 주소로는 사용되지 않음 |
+| `host` | String | adapter별 | base source host 기본 `localhost` | UDP bind 주소 및 RabbitMQ 접속 host에 사용. 일반 TCP/HTTP listener의 bind 주소로는 사용되지 않음 |
 | `port` | Integer | adapter별 | 권장 `1..65535` | network adapter별 port |
 | `path` | String | File만 예 | nonblank, directory 불가 | 파일 경로 |
 | `topicid` | String | Kafka만 예 | non-null | Kafka topic |
@@ -144,7 +144,7 @@ REST 설정에는 canonical type 사용을 권장합니다.
 | --- | --- | --- |
 | `port` | 예 | UDP listener port |
 
-한 datagram이 한 UTF-8 event입니다. 최대 packet buffer는 1,600 bytes, socket timeout은 5,000ms로 고정입니다. `host`, `timeoutMs`, `bufferSize`는 listener 동작을 바꾸지 않습니다.
+한 datagram이 한 UTF-8 event입니다. 최대 packet buffer는 65,507 bytes이며 `host`는 bind 주소(기본 `0.0.0.0`), `timeoutMs`는 socket timeout(기본 5,000ms)입니다. `bufferSize`는 사용하지 않습니다. `configParams`의 `allowedHosts` 배열에는 정확한 송신 IP/hostname을 지정할 수 있습니다. 미지정/빈 배열은 모든 송신자를 허용하며 CIDR은 지원하지 않습니다. 예: `{"allowedHosts":["192.168.50.1"]}`. UDP 송신자 IP는 인증된 장비 신원이 아닙니다.
 
 ### 3.6 HttpInputAdapter / HttpsInputAdapter
 
@@ -178,7 +178,14 @@ Top-level에서 `configParams`가 필수이며 canonical type `SnmpInputAdapter`
 | 필드 | 타입 | 필수 | 기본/제약 |
 | --- | --- | --- | --- |
 | `targets` | Array | 예 | 최소 1개 |
-| `oids` | Array | 예 | 최소 1개 |
+| `oids` | Array | 수동 모드 예 | manual에서 최소 1개, auto에서 생략 가능; auto에서는 프로필의 공통 추가 OID |
+| `collectionMode` | String | 아니오 | `auto` / `manual`; 생략 시 비어 있지 않은 oids가 있으면 manual, 나머지는 auto |
+| `profile` | String | 아니오 | `standard`(system+interfaces+HOST-RESOURCES), `network`(system+interfaces), `system` |
+| `rediscoveryIntervalMs` | Integer | 아니오 | `900000`, 범위 1000..86400000 |
+| `maxRepetitions` | Integer | 아니오 | `25`, GETBULK repetitions, 범위 1..100 |
+| `maxDiscoveredOids` | Integer | 아니오 | `4096`, 장비별 발견 OID 상한, 범위 1..16384 |
+| `discoveryTimeoutMs` | Integer | 아니오 | `30000`, 장비별 전체 탐색/별도의 자동 GET poll 시간 예산, 범위 100..300000 |
+| `maxWalkRequests` | Integer | 아니오 | `256`, 장비별 탐색 요청 상한, 범위 1..4096 |
 | `community` | String | 아니오 | root 기본 `public`, target이 override |
 | `version` | String | 아니오 | root 기본 `2c`; `1`, `v1`, `2`, `2c`, `v2c`, `3`, `v3` |
 | `intervalMs` | Number | 아니오 | `60000`, 런타임 최소 `1000` |
@@ -187,6 +194,8 @@ Top-level에서 `configParams`가 필수이며 canonical type `SnmpInputAdapter`
 | `workerThreads` | Number | 아니오 | `1`; top-level REST 값이 우선, 실제 값은 `1..targets.size()`로 제한 |
 | `queueSize` | Number | 아니오 | `1000`; top-level REST 값이 우선, 런타임 최소 `1` |
 | SNMPv3 공통 필드 | 아래 target 표와 동일 | 아니오 | 각 target의 fallback으로 사용 |
+
+자동 모드는 MIB 없이 SNMPv1 GETNEXT 또는 v2c/v3 GETBULK로 표준 서브트리를 탐색합니다. 발견한 인스턴스는 장비별 메모리에 캐시하고 재시작/주기/누락 인스턴스 시 다시 탐색합니다. 실패한 재탐색은 이전 목록을 보존합니다. 입력 DB의 OID 목록을 수정하지 않습니다. 이벤트 `discovery`는 profile/status/discovered_at/oid_count/interfaces/warnings를 포함하고 탐색 일부 실패 시 poll_status가 partial입니다. GET 요청은 최대 32개씩 묶고 tooBig이면 분할합니다. 자동 요청의 retries는 예산 안에서 최대 5회입니다.
 
 #### `targets[]`
 
@@ -349,7 +358,7 @@ DB trigger와 validator는 `json`, `grok`, `regex`, `rfc3164`, `rfc5424`, `http`
 | `JsonParser` | 사용 안 함 | 원문 JSON object를 `Map<String,Object>`로 merge. top-level array는 실패 |
 | `GrokParser` | 필수 Grok pattern | 기본 Grok pattern library를 등록하고 named capture를 field로 추가 |
 | `RegexParser` | 필수 Java regex | 이름 있는 capture group은 이름을 key로 저장. 이름 있는 그룹이 없으면 group 1=key, group 2=value이며 최소 2개 capture group 필요 |
-| `RFC3164SyslogParser` | 사용 안 함 | `FACILITY`, `SEVERITY`, `SEVERITY_TEXT`, `TIMESTAMP`, `HOST`, `TAG`, `MESSAGE`, `DECODE_ERRORS`; message의 `key=value`도 lowercase key로 추가 |
+| `RFC3164SyslogParser` | 선택 JSON `{"format":"asuswrt","hostname":"TUF-AX5400"}` | 비어 있으면 기존 RFC3164 필드와 key/value 파싱. ASUS 모드는 hostname 생략·공백 tag 지원, 미파싱 원문 보존, 송신 IP 기반 SYSLOG telemetry 생성. 연도 없는 장비 시각은 원문에 보존하고 수신 시각을 조회 기준으로 사용 |
 | `RFC5424SyslogParser` | 사용 안 함 | `syslog_FACILITY`, `syslog_SEVERITY`, `syslog_SEVERITY_TEXT`, `syslog_VERSION`, `syslog_TIMESTAMP`, `syslog_HOST`, `syslog_APP_NAME`, `syslog_PROCID`, `syslog_MSGID`, `syslog_STRUCTURED_DATA`, `syslog_MESSAGE`, `syslog_DECODE_ERRORS` |
 | `HttpParser` | 사용 안 함 | request line은 버리고 `headers` map과 `body` string 생성. header key는 uppercase |
 
@@ -824,7 +833,7 @@ schema 1.1 chunk event는 `source_id + batch_id + chunk_index`별로 `chunk_item
 | 영역 | 현재 상태 | 설정 지침 |
 | --- | --- | --- |
 | Input HTTP | metadata에 `codec`, `path_pattern`이 있으나 runtime 미사용 | route/codec 제어 인자로 간주하지 않음 |
-| Input network `host` | metadata는 bind host처럼 설명하지만 TCP/UDP/HTTP listener가 사용하지 않음 | bind 제한이 필요하면 코드 변경 필요 |
+| Input network `host` | UDP는 bind 주소로 사용하며 일반 TCP/HTTP listener는 사용하지 않음 | TCP/HTTP bind 제한이 필요하면 코드 변경 필요 |
 | Input `snmp` alias | factory/API/DB trigger 지원 | `snmp` 또는 `SnmpInputAdapter` 사용 |
 | Parser alias | validator/DB에는 있으나 runtime reflection 정규화 없음 | canonical parser class 이름 사용 |
 | Transform alias | validator/DB에는 있으나 runtime reflection 정규화 없음 | canonical transform class 이름 사용 |

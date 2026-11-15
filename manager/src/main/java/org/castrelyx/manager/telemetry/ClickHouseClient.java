@@ -24,6 +24,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 
 @Component
 public class ClickHouseClient {
@@ -797,6 +798,189 @@ public class ClickHouseClient {
         .toList();
   }
 
+  Map<String, Instant> queryLatestSyslogObservations(String assetUid) {
+    String assetFilter = assetUid == null || assetUid.isBlank() ? "" : "AND asset_uid = " + sqlString(assetUid);
+    List<Map<String, Object>> rows = queryJsonRows("""
+        SELECT asset_uid, max(observed_at) AS last_seen_at
+        FROM %s
+        WHERE source_type = 'SYSLOG' AND asset_uid != ''
+          AND observed_at >= now() - INTERVAL 30 DAY
+          AND observed_at <= now() + INTERVAL 1 MINUTE
+          %s
+        GROUP BY asset_uid
+        FORMAT JSONEachRow
+        """.formatted(queryTable("manager_events"), assetFilter));
+    Map<String, Instant> observations = new LinkedHashMap<>();
+    for (Map<String, Object> row : rows) {
+      observations.put(stringValue(row.get("asset_uid")), parseInstant(stringValue(row.get("last_seen_at"))));
+    }
+    return observations;
+  }
+
+  public Map<String, Object> queryAsuswrtInventory(String sourceId, String section, int offset) {
+    String database = properties.clickhouse().database();
+    String inventory = tableReference(database, "manager_asuswrt_inventory");
+    List<Map<String, Object>> snapshots = queryJsonRows("""
+        SELECT observed_at, payload FROM %s
+        WHERE source_id = %s AND section = %s
+        ORDER BY observed_at DESC LIMIT 1 FORMAT JSONEachRow
+        """.formatted(inventory, sqlString(sourceId), sqlString(section)));
+    Map<String, Object> result = new LinkedHashMap<>();
+    result.put("observedAt", snapshots.isEmpty() ? null : parseInstant(stringValue(snapshots.getFirst().get("observed_at"))).toString());
+    JsonNode data = snapshots.isEmpty() ? OBJECT_MAPPER.createObjectNode() : jsonObject(snapshots.getFirst().get("payload"));
+    if (!"security".equals(section)) {
+      result.put("data", data);
+      return result;
+    }
+    String history = tableReference(database, "manager_asuswrt_security");
+    int pageSize = 100;
+    List<Map<String, Object>> events = queryJsonRows("""
+        SELECT event_id, event_at, observed_at, level, message FROM %s FINAL
+        WHERE source_id = %s
+        ORDER BY coalesce(event_at, observed_at) DESC, event_id DESC
+        LIMIT %d OFFSET %d FORMAT JSONEachRow
+        """.formatted(history, sqlString(sourceId), pageSize + 1, offset));
+    var page = events.stream().limit(pageSize).map(row -> {
+      Map<String, Object> event = new LinkedHashMap<>();
+      event.put("eventId", row.get("event_id"));
+      String eventAt = stringValue(row.get("event_at"));
+      event.put("eventAt", eventAt == null || eventAt.isBlank() ? null : parseInstant(eventAt).toString());
+      event.put("observedAt", parseInstant(stringValue(row.get("observed_at"))).toString());
+      event.put("level", row.get("level"));
+      event.put("message", row.get("message"));
+      return event;
+    }).toList();
+    result.put("data", Map.of("events", page, "hasMore", events.size() > pageSize,
+        "nextOffset", offset + page.size()));
+    return result;
+  }
+
+  public record TopologySnapshot(String observedAt, JsonNode data) {}
+
+  public Map<String, Map<String, TopologySnapshot>> queryAsuswrtTopology(List<String> sourceIds) {
+    if (sourceIds.isEmpty()) return Map.of();
+
+    String inventory = tableReference(properties.clickhouse().database(), "manager_asuswrt_inventory");
+    String sources = String.join(", ", sourceIds.stream().distinct().map(ClickHouseClient::sqlString).toList());
+    List<Map<String, Object>> snapshots;
+    try {
+      snapshots = queryJsonRows("""
+          SELECT source_id, section, max(observed_at) AS latest_at, argMax(payload, observed_at) AS snapshot
+          FROM %s WHERE source_id IN (%s)
+          GROUP BY source_id, section FORMAT JSONEachRow
+          """.formatted(inventory, sources));
+    } catch (RestClientResponseException e) {
+      if (e.getResponseBodyAsString().contains("(UNKNOWN_TABLE)")) return Map.of();
+      throw e;
+    }
+
+    Map<String, Map<String, TopologySnapshot>> result = new LinkedHashMap<>();
+    for (var row : snapshots) {
+      String section = stringValue(row.get("section"));
+      JsonNode data = jsonObject(row.get("snapshot"));
+      var summary = OBJECT_MAPPER.createObjectNode();
+      switch (section) {
+        case "wireless" -> {
+          summary.set("radios", topologyRows(data, "radios", "interface", "ssid", "bssid", "channel", "channelSpec", "noiseDbm", "utilizationPct", "dfs"));
+          summary.set("stations", topologyRows(data, "stations", "interface", "mac", "hostname", "address", "rssiDbm", "txKbps", "rxKbps", "connectedSeconds"));
+        }
+        case "dhcp" -> summary.set("leases", topologyRows(data, "leases", "mac", "address", "hostname", "expiresAt"));
+        case "routes" -> {
+          summary.set("routes", topologyRows(data, "routes", "destination", "gateway", "interface", "table", "metric", "type"));
+          summary.put("policyCount", data.path("rules").size());
+        }
+        case "ipv6" -> {
+          if (data.path("mode").isTextual()) summary.set("mode", data.get("mode"));
+          summary.put("addressCount", data.path("addresses").size());
+          summary.put("routeCount", data.path("routes").size());
+          summary.put("neighborCount", data.path("neighbors").size());
+        }
+        case "forwarding" -> {
+          summary.put("configuredCount", data.path("configured").size());
+          summary.put("activeCount", data.path("active").size());
+        }
+        case "connections" -> {
+          int natCount = 0;
+          for (JsonNode connection : data.path("connections")) {
+            if (!connection.path("nat").asText("").isBlank()) natCount++;
+          }
+          summary.put("natCount", natCount);
+        }
+        case "security" -> {
+          if (data.path("routerRecords").isIntegralNumber()) summary.set("routerRecords", data.get("routerRecords"));
+        }
+        default -> { continue; }
+      }
+      String at = parseInstant(stringValue(row.get("latest_at"))).toString();
+      result.computeIfAbsent(stringValue(row.get("source_id")), ignored -> new LinkedHashMap<>())
+          .put(section, new TopologySnapshot(at, summary));
+    }
+    return result;
+  }
+
+  private static JsonNode topologyRows(JsonNode data, String collection, String... fields) {
+    var rows = OBJECT_MAPPER.createArrayNode();
+    for (JsonNode row : data.path(collection)) {
+      var projected = rows.addObject();
+      for (String field : fields) {
+        if (row.hasNonNull(field)) projected.set(field, row.get(field));
+      }
+    }
+    return rows;
+  }
+
+  public record LogicalTopology(String source, long fromMs, long untilMs, boolean limited,
+      List<Map<String, Object>> records, Map<String, Object> asusCoverage) {}
+
+  public LogicalTopology queryLogicalTopology(String source, Instant until) {
+    int limit = 5000;
+    long end = until.toEpochMilli();
+    long from = until.minus(Duration.ofMinutes(10)).toEpochMilli();
+    String database = properties.clickhouse().database();
+    if ("asus".equals(source)) {
+      var rows = queryJsonRows(LogicalTopologySql.asus(tableReference(database, "manager_events"), from, end, limit + 1));
+      return new LogicalTopology(source, from, end, rows.size() > limit, rows.stream().limit(limit).toList(), null);
+    }
+    var zeek = queryZeekTopology(database, from, end, limit + 1);
+    if ("zeek".equals(source)) {
+      return new LogicalTopology(source, from, end, zeek.size() > limit, zeek.stream().limit(limit).toList(), null);
+    }
+
+    String table = tableReference(database, "manager_asuswrt_connection_snapshots");
+    Map<String, Object> coverage;
+    List<Map<String, Object>> connections = List.of();
+    try {
+      var coverageRows = queryJsonRows(LogicalTopologySql.connectionCoverage(table, from, end));
+      coverage = coverageRows.isEmpty() ? Map.of("samples", 0) : coverageRows.getFirst();
+      if (coverage.get("samples") instanceof Number samples && samples.longValue() > 0) {
+        connections = queryJsonRows(LogicalTopologySql.connections(table, from, end, limit + 1));
+      }
+    } catch (RestClientResponseException e) {
+      if (!e.getResponseBodyAsString().contains("(UNKNOWN_TABLE)")) throw e;
+      coverage = Map.of("samples", 0);
+    }
+    var combined = new ArrayList<Map<String, Object>>();
+    combined.addAll(zeek.stream().limit(limit).map(row -> withCaptureSource(row, "zeek")).toList());
+    combined.addAll(connections.stream().limit(limit).map(row -> withCaptureSource(row, "connections")).toList());
+    combined.sort(Comparator.comparingLong((Map<String, Object> row) -> ((Number) row.get("endMs")).longValue()).reversed());
+    return new LogicalTopology(source, from, end, zeek.size() > limit || connections.size() > limit, combined, coverage);
+  }
+
+  private List<Map<String, Object>> queryZeekTopology(String database, long from, long until, int limit) {
+    try {
+      return queryJsonRows(LogicalTopologySql.zeek(tableReference(database, "castrelyx_router_events"), from, until, limit));
+    } catch (RestClientResponseException e) {
+      if (!e.getResponseBodyAsString().contains("(UNKNOWN_TABLE)")) throw e;
+      return queryJsonRows(LogicalTopologySql.canonicalZeek(tableReference(database, "manager_events"), from, until, limit));
+    }
+  }
+
+  private static Map<String, Object> withCaptureSource(Map<String, Object> row, String source) {
+    var tagged = new LinkedHashMap<>(row);
+    tagged.put("captureSource", source);
+    return tagged;
+  }
+
   public Map<String, Object> queryAgentDashboard(String assetUid) {
     String metricTable = queryTable("manager_metric_samples");
     String stateTable = queryTable("manager_state_snapshots");
@@ -1011,7 +1195,7 @@ public class ClickHouseClient {
           FROM %s
           WHERE observed_at >= now() - %s
             AND asset_uid != ''
-            AND (source_type = 'AGENT' OR
+            AND (source_type IN ('AGENT', 'SYSLOG') OR
               (source_type = 'SECURITY_ROUTER' AND JSONExtractString(event_json, 'log_family') = 'zeek'))
             AND JSONExtractString(event_json, 'message') != ''
             %s %s %s %s
@@ -1040,7 +1224,7 @@ public class ClickHouseClient {
                 toString(cityHash64(concat(toString(observed_at), event_type, event_json))))) AS log_key
           FROM %s
           WHERE observed_at >= now() - %s AND observed_at <= now() + INTERVAL 1 MINUTE
-            AND asset_uid != '' AND source_type IN ('AGENT', 'SECURITY_ROUTER')
+            AND asset_uid != '' AND source_type IN ('AGENT', 'SECURITY_ROUTER', 'SYSLOG')
             AND JSONExtractString(event_json, 'message') != '' %s
           ORDER BY observed_at DESC, source_id DESC, log_key DESC
           LIMIT 1 BY asset_uid, source_type, source_id, log_key
@@ -1062,7 +1246,7 @@ public class ClickHouseClient {
             if(source_type = 'SECURITY_ROUTER', JSONExtractString(event_json, 'event_id'),
               toString(cityHash64(concat(toString(observed_at), event_type, event_json)))) AS log_key
           FROM %s
-          WHERE asset_uid = %s AND source_type IN ('AGENT', 'SECURITY_ROUTER')
+          WHERE asset_uid = %s AND source_type IN ('AGENT', 'SECURITY_ROUTER', 'SYSLOG')
             AND observed_at >= now() - %s
             %s %s %s
           ORDER BY observed_at DESC, source_id DESC, log_key DESC
@@ -1077,7 +1261,7 @@ public class ClickHouseClient {
     List<Map<String,Object>> status=queryJsonRows("""
         SELECT max(JSONExtractString(event_json, 'received_at')) AS last_received_at,
           max(JSONExtractString(event_json, 'stored_at')) AS last_stored_at,
-          countIf(source_type = 'SECURITY_ROUTER') AS stored_rows
+          countIf(source_type IN ('SECURITY_ROUTER', 'SYSLOG')) AS stored_rows
         FROM %s WHERE asset_uid = %s AND observed_at >= now() - INTERVAL 30 DAY
         FORMAT JSONEachRow
         """.formatted(table,sqlString(assetUid)));

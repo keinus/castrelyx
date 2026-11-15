@@ -74,6 +74,14 @@ export function hydrate(adapter: Adapter, stage: Stage): Adapter {
     configParams: decodeConfig(adapter.configParams),
   };
   if (stage === "output" && !value.messagetype) value.messagetype = "all";
+  if (
+    value.type === "SnmpInputAdapter" &&
+    value.configParams.collectionMode == null
+  )
+    value.configParams.collectionMode =
+      Array.isArray(value.configParams.oids) && value.configParams.oids.length
+        ? "manual"
+        : "auto";
   for (const field of definition(stage, adapter.type)?.fields || []) {
     if (getPath(value, field.path) == null && field.default !== undefined)
       value = setPath(
@@ -248,13 +256,24 @@ export function validate(
         errors["configParams.targets"] =
           `${invalid} Use the Authentication defaults or target overrides.`;
     }
+    const oids = Array.isArray(config.oids) ? config.oids : [];
+    const mode = config.collectionMode ?? (oids.length ? "manual" : "auto");
+    if (!["auto", "manual"].includes(mode))
+      errors["configParams.collectionMode"] =
+        "Choose auto or manual collection.";
+    if (mode === "manual" && !oids.length)
+      errors["configParams.oids"] = "Add at least one OID in manual mode.";
+    if (!Array.isArray(config.oids) && config.oids != null)
+      errors["configParams.oids"] = "OIDs must be a list.";
     if (
-      (config.oids || []).some(
+      oids.some(
         (oid: any) =>
-          !String(typeof oid === "string" ? oid : oid.oid || "").trim(),
+          !/^\.?[0-9]+(?:\.[0-9]+)+$/.test(
+            String(typeof oid === "string" ? oid : oid?.oid || ""),
+          ),
       )
     )
-      errors["configParams.oids"] = "Each OID needs an identifier.";
+      errors["configParams.oids"] = "Each OID needs a numeric identifier.";
   }
   if (type === "SnmpNotificationInputAdapter") {
     const users = config.users || [];

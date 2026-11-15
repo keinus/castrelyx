@@ -1,0 +1,16 @@
+[Unit]
+Description=Read ASUSWRT network inventory and security notifications
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/castrelyx/asuswrt-telemetry/collector.env
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/castrelyx/asuswrt/inventory.py
+TimeoutStartSec=50s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
