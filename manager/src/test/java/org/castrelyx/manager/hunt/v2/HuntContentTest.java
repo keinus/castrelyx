@@ -45,6 +45,28 @@ class HuntContentTest {
     assertThatThrownBy(() -> indicator(data)).isInstanceOf(IllegalArgumentException.class);
   }
 
+  @Test
+  void acceptsInternationalDnsNamesButRejectsUrlsAndWildcardsAsIndicators() {
+    var data = new HashMap<String, Object>(Map.of("type", "domain", "value", "Bücher.Example.",
+        "source", "analyst review", "confidence", 75, "expiresAt", Instant.now().plusSeconds(86400).toString()));
+    assertThatCode(() -> indicator(data)).doesNotThrowAnyException();
+    for (String value : List.of("https://example.test/", "*.example.test", "127.0.0.1")) {
+      data.put("value", value);
+      assertThatThrownBy(() -> indicator(data)).isInstanceOf(IllegalArgumentException.class);
+    }
+  }
+
+  @Test
+  void idnaDeviationLabelsRequireExplicitAsciiEncodingInsteadOfChangingTheHost() {
+    var data = new HashMap<String, Object>(Map.of("type", "domain", "value", "xn--fa-hia.example",
+        "source", "analyst review", "confidence", 75, "expiresAt", Instant.now().plusSeconds(86400).toString()));
+    assertThatCode(() -> indicator(data)).doesNotThrowAnyException();
+    for (String value : List.of("faß.example", "FAẞ.example", "ς.example", "a\u200Cb.example", "a\u200Db.example")) {
+      data.put("value", value);
+      assertThatThrownBy(() -> indicator(data)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Punycode");
+    }
+  }
+
   private void lookup(String name, List<String> values) {
     HuntContent.validate("lookup", new HuntWorkspace.Save(name, true, Map.of("values", values), 0));
   }

@@ -775,17 +775,25 @@ public class ClickHouseClient {
   public List<ObservedAgentSource> fetchObservedAgentSources() {
     String table = queryTable("manager_state_snapshots");
     List<Map<String, Object>> rows = queryJsonRows("""
+        WITH coalesce(
+          nullIf(JSONExtractString(state_json, 'additionalAttributes', 'payload', 'management_ip'), ''),
+          nullIf(JSONExtractString(state_json, 'additionalAttributes', 'payload', 'ip_address'), ''),
+          nullIf(JSONExtractString(state_json, 'management_ip'), ''),
+          JSONExtractString(state_json, 'ip_address')) AS reported_ip
         SELECT
-          asset_uid,
-          argMax(source_id, observed_at) AS source_id,
+          source_id,
           max(observed_at) AS last_seen_at,
-          argMax(state_json, observed_at) AS identity_json
+          argMax(asset_uid, tuple(observed_at, asset_uid)) AS latest_asset_uid,
+          argMin(asset_uid, tuple(-toUnixTimestamp64Milli(observed_at), asset_uid)) AS first_latest_asset_uid,
+          argMax(reported_ip, tuple(observed_at, reported_ip)) AS latest_ip,
+          argMin(reported_ip, tuple(-toUnixTimestamp64Milli(observed_at), reported_ip)) AS first_latest_ip,
+          argMax(state_json, tuple(observed_at, asset_uid, state_json)) AS identity_json
         FROM %s
-        WHERE asset_uid != ''
+        WHERE asset_uid != '' AND source_id != ''
           AND source_type = 'AGENT'
           AND state_type = 'identity'
-        GROUP BY asset_uid
-        ORDER BY last_seen_at DESC
+        GROUP BY source_id
+        ORDER BY last_seen_at DESC, source_id
         LIMIT 500
         FORMAT JSONEachRow
         """.formatted(table));
@@ -793,8 +801,39 @@ public class ClickHouseClient {
         .map(row -> new ObservedAgentSource(
             stringValue(row.get("source_id")),
             parseInstant(stringValue(row.get("last_seen_at"))),
-            stringValue(row.get("identity_json"))))
+            stringValue(row.get("identity_json")),
+            stringValue(row.get("latest_asset_uid")),
+            !java.util.Objects.equals(row.get("latest_asset_uid"), row.get("first_latest_asset_uid")),
+            !java.util.Objects.equals(row.get("latest_ip"), row.get("first_latest_ip"))))
         .filter(source -> source.sourceId() != null && !source.sourceId().isBlank())
+        .toList();
+  }
+
+  public List<ObservedAgentInterface> fetchObservedAgentInterfaces() {
+    String table = queryTable("manager_state_snapshots");
+    return latestAgentInterfaces("SELECT * FROM " + table
+        + " WHERE source_type = 'AGENT' AND state_type = 'interface' AND source_id != '' AND asset_uid != ''"
+        + " AND state_key != '' AND observed_at >= now() - INTERVAL 2 DAY", "LIMIT 2000");
+  }
+
+  private List<ObservedAgentInterface> latestAgentInterfaces(String input, String limit) {
+    return queryJsonRows("""
+        SELECT source_id, state_key, max(observed_at) AS last_seen_at,
+          argMax(tuple(asset_uid,state_json), tuple(observed_at,asset_uid,state_json)) AS latest,
+          argMin(tuple(asset_uid,state_json), tuple(-toUnixTimestamp64Milli(observed_at),asset_uid,state_json))
+            AS first_latest,
+          tupleElement(latest,1) AS latest_owner, tupleElement(latest,2) AS snapshot,
+          latest != first_latest AS conflicted
+        FROM (%s)
+        GROUP BY source_id, state_key
+        ORDER BY last_seen_at DESC, source_id, state_key
+        %s
+        FORMAT JSONEachRow
+        """.formatted(input, limit)).stream()
+        .map(row -> new ObservedAgentInterface(stringValue(row.get("source_id")),
+            stringValue(row.get("latest_owner")), stringValue(row.get("state_key")),
+            parseInstant(stringValue(row.get("last_seen_at"))), stringValue(row.get("snapshot")),
+            Boolean.TRUE.equals(row.get("conflicted")) || "1".equals(stringValue(row.get("conflicted")))))
         .toList();
   }
 
@@ -857,18 +896,47 @@ public class ClickHouseClient {
 
   public record TopologySnapshot(String observedAt, JsonNode data) {}
 
+  public record TopologyInterface(String sourceId, String assetUid, String name, String observedAt, List<String> addresses, String mac) {}
+
+  public List<TopologyInterface> queryTopologyInterfaces() {
+    var result = new ArrayList<TopologyInterface>();
+    String input = currentStateInput(queryTable("manager_state_snapshots"),
+        "AND source_type = 'AGENT' AND state_type = 'interface' AND source_id != '' AND state_key != ''"
+        + " AND observed_at >= now() - INTERVAL 2 HOUR AND observed_at <= now() + INTERVAL 1 MINUTE");
+    for (var adapter : latestAgentInterfaces(input + " SELECT * FROM eligible_states", "")) {
+      if (adapter.conflicted()) continue;
+      var body = jsonObject(adapter.snapshot());
+      if (body.path("deleted").asBoolean() || !"up".equalsIgnoreCase(body.path("oper_status").asText()) || !body.path("addresses").isArray()) continue;
+      var addresses = new ArrayList<String>();
+      for (var address : body.path("addresses")) {
+        if (address.isTextual() && !address.asText().isBlank()) addresses.add(address.asText());
+      }
+      if (!addresses.isEmpty()) result.add(new TopologyInterface(adapter.sourceId(), adapter.assetUid(), adapter.adapter(),
+          adapter.observedAt().toString(), addresses, body.path("mac_address").asText("")));
+    }
+    return result;
+  }
+
+  public Map<String, Map<String, TopologySnapshot>> queryRecentRouterStructure() {
+    return queryTopologySnapshots("source_id != '' AND section IN ('routes','ipv6','wireless','dhcp')"
+        + " AND observed_at >= now() - INTERVAL 10 MINUTE AND observed_at <= now() + INTERVAL 1 MINUTE");
+  }
+
   public Map<String, Map<String, TopologySnapshot>> queryAsuswrtTopology(List<String> sourceIds) {
     if (sourceIds.isEmpty()) return Map.of();
-
-    String inventory = tableReference(properties.clickhouse().database(), "manager_asuswrt_inventory");
     String sources = String.join(", ", sourceIds.stream().distinct().map(ClickHouseClient::sqlString).toList());
+    return queryTopologySnapshots("source_id IN (" + sources + ")");
+  }
+
+  private Map<String, Map<String, TopologySnapshot>> queryTopologySnapshots(String filter) {
+    String inventory = tableReference(properties.clickhouse().database(), "manager_asuswrt_inventory");
     List<Map<String, Object>> snapshots;
     try {
       snapshots = queryJsonRows("""
           SELECT source_id, section, max(observed_at) AS latest_at, argMax(payload, observed_at) AS snapshot
-          FROM %s WHERE source_id IN (%s)
+          FROM %s WHERE %s
           GROUP BY source_id, section FORMAT JSONEachRow
-          """.formatted(inventory, sources));
+          """.formatted(inventory, filter));
     } catch (RestClientResponseException e) {
       if (e.getResponseBodyAsString().contains("(UNKNOWN_TABLE)")) return Map.of();
       throw e;
@@ -882,7 +950,7 @@ public class ClickHouseClient {
       switch (section) {
         case "wireless" -> {
           summary.set("radios", topologyRows(data, "radios", "interface", "ssid", "bssid", "channel", "channelSpec", "noiseDbm", "utilizationPct", "dfs"));
-          summary.set("stations", topologyRows(data, "stations", "interface", "mac", "hostname", "address", "rssiDbm", "txKbps", "rxKbps", "connectedSeconds"));
+          summary.set("stations", topologyRows(data, "stations", "interface", "mac", "hostname", "address", "addressSource", "rssiDbm", "txKbps", "rxKbps", "connectedSeconds"));
         }
         case "dhcp" -> summary.set("leases", topologyRows(data, "leases", "mac", "address", "hostname", "expiresAt"));
         case "routes" -> {
@@ -894,6 +962,9 @@ public class ClickHouseClient {
           summary.put("addressCount", data.path("addresses").size());
           summary.put("routeCount", data.path("routes").size());
           summary.put("neighborCount", data.path("neighbors").size());
+          summary.set("addresses", topologyRows(data, "addresses", "interface", "address", "scope"));
+          summary.set("routes", topologyRows(data, "routes", "destination", "gateway", "interface", "table", "metric", "type"));
+          summary.set("neighbors", topologyRows(data, "neighbors", "interface", "address", "mac", "state"));
         }
         case "forwarding" -> {
           summary.put("configuredCount", data.path("configured").size());
@@ -1081,19 +1152,13 @@ public class ClickHouseClient {
         "events", events.stream().map(ClickHouseClient::normalizeDashboardKeys).toList());
   }
 
-  private Map<String, List<Map<String, Object>>> queryDashboardStateRowsByType(
-      String stateTable,
-      String assetFilter,
-      int stateTypeLimit,
-      int packageLimit) {
-    List<Map<String, Object>> rows = queryJsonRows("""
+  private static String currentStateInput(String stateTable, String filter) {
+    return """
         WITH
           scoped_states AS (
             SELECT asset_uid, source_id, state_type, state_key, state_json, observed_at
             FROM %s
             WHERE asset_uid != ''
-              AND state_type IN ('socket', 'service', 'firewall', 'interface', 'process', 'package')
-              %s
               %s
           ),
           complete_full_snapshots AS (
@@ -1114,7 +1179,61 @@ public class ClickHouseClient {
             FROM complete_full_snapshots
             GROUP BY asset_uid, source_id, state_type
           ),
-          current_states AS (
+          eligible_states AS (
+            SELECT scoped_states.*
+            FROM scoped_states LEFT JOIN latest_full USING (asset_uid, source_id, state_type)
+            WHERE observed_at >= coalesce(latest_full_at, toDateTime64(0, 3))
+          )
+        """.formatted(stateTable, filter);
+  }
+
+  public record ServiceState(String assetUid, String key, String name, String displayName,
+                             String status, boolean deleted, Instant observedAt) {
+    public boolean failed() {
+      return !deleted && ("failed".equals(status) || "error".equals(status));
+    }
+
+    public boolean recovered() {
+      return deleted || List.of("active", "running", "exited", "stopped", "dead", "listening", "started", "ok", "up")
+          .contains(status);
+    }
+  }
+
+  public List<ServiceState> queryServiceStates(String assetUid, boolean failuresOnly) {
+    var assetFilter = assetUid == null || assetUid.isBlank() ? "" : " AND asset_uid = " + sqlString(assetUid);
+    var input = currentStateInput(queryTable("manager_state_snapshots"),
+        "AND source_type = 'AGENT' AND state_type = 'service' AND state_key != ''"
+            + " AND observed_at >= now() - INTERVAL 2 HOUR AND observed_at <= now() + INTERVAL 1 MINUTE" + assetFilter);
+    var failedFilter = failuresOnly
+        ? "WHERE NOT JSONExtractBool(state_json, 'deleted') AND lowerUTF8(trimBoth(JSONExtractString(state_json, 'status'))) IN ('failed', 'error')"
+        : "";
+    return queryJsonRows(input + """
+        SELECT asset_uid, state_key, state_json, latest_at AS observed_at FROM (
+          SELECT asset_uid, state_key, argMax(state_json, tuple(observed_at, state_json)) AS state_json,
+            max(observed_at) AS latest_at
+          FROM eligible_states GROUP BY asset_uid, state_key
+        ) %s
+        ORDER BY asset_uid, latest_at DESC, state_key
+        FORMAT JSONEachRow
+        """.formatted(failedFilter)).stream().map(row -> {
+          JsonNode service = jsonObject(row.get("state_json"));
+          String key = stringValue(row.get("state_key"));
+          String name = service.path("name").asText("");
+          return new ServiceState(stringValue(row.get("asset_uid")), key, name.isBlank() ? key : name,
+              nullableText(service, "display_name"), service.path("status").asText("").strip().toLowerCase(java.util.Locale.ROOT),
+              service.path("deleted").asBoolean(), parseInstant(stringValue(row.get("observed_at"))));
+        }).toList();
+  }
+
+  private Map<String, List<Map<String, Object>>> queryDashboardStateRowsByType(
+      String stateTable,
+      String assetFilter,
+      int stateTypeLimit,
+      int packageLimit) {
+    String input = currentStateInput(stateTable, "AND state_type IN ('socket', 'service', 'firewall', 'interface', 'process', 'package') "
+        + STATE_DASHBOARD_FILTER + " " + assetFilter);
+    List<Map<String, Object>> rows = queryJsonRows(input + """
+          , current_states AS (
             SELECT
               asset_uid,
               source_id,
@@ -1122,13 +1241,7 @@ public class ClickHouseClient {
               state_key,
               argMax(state_json, observed_at) AS state_json,
               max(observed_at) AS latest_observed_at
-            FROM (
-              SELECT
-                scoped_states.*
-              FROM scoped_states
-              LEFT JOIN latest_full USING (asset_uid, source_id, state_type)
-              WHERE observed_at >= coalesce(latest_full_at, toDateTime64(0, 3))
-            )
+            FROM eligible_states
             GROUP BY asset_uid, source_id, state_type, state_key
           ),
           ranked_states AS (
@@ -1152,7 +1265,7 @@ public class ClickHouseClient {
         WHERE state_rank <= if(state_type = 'package', %d, %d)
         ORDER BY latest_observed_at DESC
         FORMAT JSONEachRow
-        """.formatted(stateTable, STATE_DASHBOARD_FILTER, assetFilter, packageLimit, stateTypeLimit)).stream()
+        """.formatted(packageLimit, stateTypeLimit)).stream()
         .map(ClickHouseClient::canonicalStateRow)
         .toList();
 
@@ -1812,8 +1925,21 @@ public class ClickHouseClient {
   public record ObservedAgentSource(
       String sourceId,
       Instant lastSeenAt,
-      String identityJson) {
+      String identityJson,
+      String assetUid,
+      boolean conflicted,
+      boolean addressConflicted) {
+    public ObservedAgentSource(String sourceId, Instant lastSeenAt, String identityJson) {
+      this(sourceId, lastSeenAt, identityJson, null, false, false);
+    }
+    public ObservedAgentSource(String sourceId, Instant lastSeenAt, String identityJson,
+        String assetUid, boolean conflicted) {
+      this(sourceId, lastSeenAt, identityJson, assetUid, conflicted, false);
+    }
   }
+
+  public record ObservedAgentInterface(String sourceId, String assetUid, String adapter,
+                                       Instant observedAt, String snapshot, boolean conflicted) {}
 
   public record DiskIo(
       String assetUid,

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { huntApi, type HuntStorageStatus } from "../lib/huntApi";
+import { HuntField } from "./HuntHelp";
 
 /** Administrator rollout controls; submission and actual mutation completion stay distinct. */
 export function HuntStoragePanel() {
@@ -131,10 +132,8 @@ export function HuntStoragePanel() {
               );
             }}
           >
-            <label>
-              백필 대상 일자
+            <HuntField label="백필 대상 일자" className="hw-field-inline" help="저장된 로그에서 조회 최적화용 필드를 다시 채울 일자를 선택하세요. 요청 후 아래의 저장소 변경 상태에서 완료를 확인할 수 있습니다.">
               <select
-                aria-label="백필 대상 일자"
                 value={partition}
                 onChange={(event) => setPartition(event.target.value)}
                 disabled={busy || pending}
@@ -150,7 +149,7 @@ export function HuntStoragePanel() {
                   </option>
                 ))}
               </select>
-            </label>
+            </HuntField>
             <button
               type="submit"
               disabled={busy || pending || !status.schema.ready || !partition}

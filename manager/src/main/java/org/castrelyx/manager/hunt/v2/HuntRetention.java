@@ -15,16 +15,19 @@ import org.springframework.transaction.annotation.Transactional;
 public class HuntRetention {
   private final JdbcTemplate db;
   private final Clock clock;
+  private final PriorityHuntStore priorityCases;
 
-  public HuntRetention(JdbcTemplate db, Clock clock) {
+  public HuntRetention(JdbcTemplate db, Clock clock, PriorityHuntStore priorityCases) {
     this.db = db;
     this.clock = clock;
+    this.priorityCases = priorityCases;
   }
 
   @Scheduled(fixedDelay = 3600000, initialDelay = 3600000)
   @Transactional
   public void expire() {
     var now = Timestamp.from(Instant.now(clock));
+    priorityCases.expire(now.toInstant());
     db.update(
         "update hunt_query_jobs set state='FAILED',error_message='조회 대기 시간이 만료되었습니다.',updated_at=?"
             + " where state='QUEUED' and expires_at<=?",

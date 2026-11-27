@@ -74,6 +74,50 @@ describe('OverviewView', () => {
     expect(within(inspector).getByText(/Syslog 수집/)).toBeInTheDocument();
   });
 
+  it('shows five recent messages scoped to the selected asset', async () => {
+    const localLogs = Array.from({ length: 5 }, (_, index) => ({ assetUid: 'nas', eventType: 'syslog.message',
+      message: `Original syslog line ${index}`, observedAt: `2026-07-06T11:5${9 - index}:00Z` }));
+    mockFetch({
+      '/api/metrics/assets?range=15m': { body: assetMetrics },
+      '/api/dashboards/agent': { body: agentDashboard },
+      '/api/agent/logs?range=15m&severity=ALL&family=ALL&query=&limit=200': { body: [] },
+      '/api/agent/logs?range=15m&severity=ALL&family=ALL&query=&limit=5&assetUid=nas': { body: localLogs },
+      '/api/traffic/interfaces?range=15m': { body: [] },
+      '/api/metrics/assets/nas?range=15m&bucket=auto': { body: nasDetail }
+    });
+
+    render(<OverviewView summary={summary} alerts={[]} />);
+
+    const inspector = await screen.findByRole('complementary', { name: 'nas 자산 인스펙터' });
+    expect(await within(inspector).findAllByText(/Original syslog line/)).toHaveLength(5);
+    expect(within(inspector).getAllByText(/Original syslog line/).map(item => item.textContent))
+      .toEqual(localLogs.map(item => item.message));
+  });
+
+  it('opens the failed service record and its matching host log', async () => {
+    mockFetch({
+      '/api/metrics/assets?range=15m': { body: assetMetrics },
+      '/api/dashboards/agent': { body: agentDashboard },
+      '/api/traffic/interfaces?range=15m': { body: [] },
+      '/api/metrics/assets/nas?range=15m&bucket=auto': { body: {
+        ...nasDetail, services: [{ name: 'sshd.service', status: 'failed' },
+          { name: 'oneshot.service', status: 'exited' }, { name: 'backup.service', status: 'stopped' }]
+      } },
+      '/api/agent/logs?range=24h&severity=ALL&family=ALL&query=sshd.service&limit=5&assetUid=nas': { body: [
+        { assetUid: 'nas', message: 'sshd.service: Startup failed with result exit-code.' }
+      ] }
+    });
+
+    render(<OverviewView summary={summary} alerts={[]} />);
+
+    const inspector = await screen.findByRole('complementary', { name: 'nas 자산 인스펙터' });
+    fireEvent.click(await within(inspector).findByRole('button', { name: '서비스 실패 1건' }));
+    fireEvent.click(within(inspector).getByRole('button', { name: 'sshd.service' }));
+    expect(await within(inspector).findByText('sshd.service: Startup failed with result exit-code.')).toBeInTheDocument();
+    expect(within(inspector).queryByText('oneshot.service')).not.toBeInTheDocument();
+    expect(within(inspector).queryByText('backup.service')).not.toBeInTheDocument();
+  });
+
   it('shows the most severe reason and the number of other reasons in both layouts', async () => {
     mockFetch({
       '/api/metrics/assets?range=15m': { body: assetMetrics },

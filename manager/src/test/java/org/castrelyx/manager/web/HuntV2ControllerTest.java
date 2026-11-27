@@ -116,6 +116,18 @@ class HuntV2ControllerTest {
   }
 
   @Test
+  void viewerCanReadCollectionCoverage() throws Exception {
+    when(storage.coverage(any(Instant.class))).thenReturn(List.of(Map.of(
+        "source_type", "AGENT", "source_id", "sensor", "event_type", "process.start", "count", 3,
+        "addressFields", 2, "accountFields", 0, "processFields", 3)));
+    mvc.perform(get(base + "/coverage").cookie(viewer))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$[0].source_id").value("sensor"))
+        .andExpect(jsonPath("$[0].count").value(3))
+        .andExpect(jsonPath("$[0].accountFields").value(0));
+  }
+
+  @Test
   void compoundAggregationChecksEveryDimensionAndReturnsExplicitTopGroupAndGraphCoverage()
       throws Exception {
     var spec = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(query());

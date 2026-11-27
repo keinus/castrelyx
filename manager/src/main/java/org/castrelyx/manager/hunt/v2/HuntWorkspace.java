@@ -234,6 +234,15 @@ public class HuntWorkspace {
     snapshot.put("schemaVersion", "hunt-2.0");
     snapshot.put("assetAliases", aliases);
     snapshot.put("scenarioContext", jobs.context(jobId, user));
+    return pinSnapshot(target, jobId, eventId, snapshot, user);
+  }
+
+  /** Caller holds the investigation lock or has created it in the same transaction. */
+  Map<String, Object> pinSnapshot(
+      Resource target, String jobId, String eventId, Map<String, Object> snapshot, AuthUser user) {
+    mutate(user);
+    cases.requireEdit(target, user);
+    String investigation = target.id();
     String encoded = encode(snapshot), hash = hash(encoded), id = UUID.randomUUID().toString();
     Instant now = Instant.now(clock);
     db.update(

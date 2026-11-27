@@ -17,6 +17,7 @@ type Station = {
   interface: string;
   mac: string;
   address?: string;
+  addressSource?: 'arp';
   hostname?: string;
   rssiDbm?: number;
   txKbps?: number;
@@ -39,13 +40,18 @@ export type TopologySections = {
   wireless?: Snapshot<{ radios: Radio[]; stations: Station[] }>;
   dhcp?: Snapshot<{ leases: Lease[] }>;
   routes?: Snapshot<{ routes: Route[]; policyCount: number }>;
-  ipv6?: Snapshot<{ mode?: string; addressCount: number; routeCount: number; neighborCount: number }>;
+  ipv6?: Snapshot<{ mode?: string; addressCount: number; routeCount: number; neighborCount: number;
+    addresses?: { interface: string; address: string; scope?: string }[];
+    routes?: Route[];
+    neighbors?: { interface: string; address: string; mac?: string; state?: string }[] }>;
   forwarding?: Snapshot<{ configuredCount: number; activeCount: number }>;
   connections?: Snapshot<{ natCount: number }>;
   security?: Snapshot<{ routerRecords?: number }>;
 };
 
-export type NetworkTopology = { routers: { assetUid: string; sections: TopologySections }[] };
+export type ObservedInterface = { sourceId: string; assetUid: string; name: string; observedAt: string; addresses: string[]; mac?: string };
+export type NetworkTopology = { routers: { assetUid: string | null; sourceId?: string; sections: TopologySections }[];
+  interfaces?: ObservedInterface[]; unavailable?: string[] };
 
 export type TopologyNode = {
   id: string;
@@ -173,7 +179,7 @@ export function buildTopology(router: Asset | undefined, sections: TopologySecti
   for (const mac of new Set([...leases.keys(), ...stations.keys()])) {
     const lease = leases.get(mac);
     const station = stations.get(mac);
-    const address = (stationIsNewer ? station?.address : undefined) || lease?.address || undefined;
+    const address = (stationIsNewer || station?.addressSource === 'arp' ? station?.address : undefined) || lease?.address || undefined;
     const hostname = (stationIsNewer ? station?.hostname : undefined) || lease?.hostname;
     endpoints.set(mac, {
       id: `device:${mac}`, kind: station ? 'station' : 'lease', label: hostname || address || mac,

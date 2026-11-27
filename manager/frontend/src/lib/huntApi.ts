@@ -332,10 +332,59 @@ export type HuntStorageStatus = {
   }[];
 };
 const root = "/api/security/hunt/v2";
-async function token(): Promise<string> {
-  const response = await fetch(`${root}/session`, { credentials: "include" });
+export class HuntRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+export type PriorityCase = {
+  id: string;
+  relatedCaseIds?: string[] | null;
+  changeReason?: string | null;
+  changedAt?: string | null;
+  match: {
+    groupKey: string;
+    title: string;
+    detectionKind?: "IP_PERIODIC" | "NEW_DESTINATION_PERIODIC" | "ACCOUNT_SEQUENCE" | "IOC_OBSERVATION" | null;
+    subjectType?: string | null;
+    subject?: string | null;
+    attribution?: "CONFIRMED" | "CANDIDATE" | "AMBIGUOUS" | "UNKNOWN" | null;
+    candidateAssets?: string[] | null;
+    assetUid: string | null;
+    assetName: string | null;
+    sourceIp: string | null;
+    destinationIp: string | null;
+    observer: string | null;
+    priority: "P1" | "P2";
+    confidence: "HIGH" | "MEDIUM";
+    firstSeenAt: string;
+    lastSeenAt: string;
+    flowCount: number;
+    reasons: string[];
+    gaps: string[];
+    evidence: {
+      id: string;
+      source: string;
+      kind: string;
+      at: string;
+      summary: string;
+      relation?: "DIRECT" | "DERIVED" | "CONTEXT" | null;
+      originId?: string | null;
+    }[];
+  };
+};
+export type PriorityCaseQueue = {
+  status: "WAITING" | "READY" | "PARTIAL" | "DELAYED" | "NEEDS_CONFIGURATION" | "FAILED";
+  message: string;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+  cases: PriorityCase[];
+  coverage?: { detector: string; status: string; message: string; lastObservationAt: string | null }[] | null;
+};
+async function token(signal?: AbortSignal): Promise<string> {
+  const response = await fetch(`${root}/session`, { credentials: "include", signal });
   if (!response.ok)
-    throw new Error("헌팅 세션을 확인할 수 없습니다. 다시 로그인하세요.");
+    throw new HuntRequestError(response.status, "헌팅 세션을 확인할 수 없습니다. 다시 로그인하세요.");
   return String((await response.json()).csrfToken);
 }
 async function request<T>(
@@ -343,14 +392,15 @@ async function request<T>(
   body?: unknown,
   method = "POST",
   signal?: AbortSignal,
+  base = root,
 ): Promise<T> {
-  const response = await fetch(root + path, {
+  const response = await fetch(base + path, {
     method: body === undefined ? "GET" : method,
     credentials: "include",
     signal,
     headers: {
       "Content-Type": "application/json",
-      ...(body === undefined ? {} : { "X-Hunt-CSRF": await token() }),
+      ...(body === undefined ? {} : { "X-Hunt-CSRF": await token(signal) }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
@@ -359,13 +409,59 @@ async function request<T>(
       error?: string;
       message?: string;
     } | null;
-    throw new Error(
-      data?.error ?? data?.message ?? `조회 실패 (${response.status})`,
-    );
+    const message = [data?.error, data?.message].find(value => typeof value === "string" && value.trim());
+    throw new HuntRequestError(response.status, message || `조회 실패 (${response.status})`);
   }
   return (await response.json()) as T;
 }
+export type IncidentStatus = 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED';
+export type SecurityIncident = {
+  id: string;
+  caseId: string;
+  title: string;
+  priority: 'P1';
+  status: IncidentStatus;
+  assetUid: string | null;
+  assetName: string | null;
+  destinationIp: string;
+  flowCount: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  openedAt: string;
+  acknowledgedBy: string | null;
+  resolvedBy: string | null;
+  notificationStatus: 'PENDING' | 'RETRY' | 'SENDING' | 'SENT' | 'INBOX';
+  notifiedAt: string | null;
+  notificationAttempts: number;
+};
+export type IncidentDetail = SecurityIncident & { match: PriorityCase['match'] };
+export type InboxNotification = { incidentId: string; title: string; receivedAt: string };
+export type IncidentPage = {
+  items: SecurityIncident[]; total: number; openCount: number; notificationConfigured: boolean;
+  notificationChannel?: 'CASTRELYX' | 'WEBHOOK' | 'NONE';
+  latestInboxNotification?: InboxNotification | null;
+};
+const incidentsPath = '/api/security/incidents';
+export const incidentPageSize = 50;
+export const incidentApi = {
+  list(status: IncidentStatus | '', offset: number, signal: AbortSignal) {
+    const params = new URLSearchParams({ limit: String(incidentPageSize), offset: String(offset) });
+    if (status) params.set('status', status);
+    return request<IncidentPage>('?' + params, undefined, 'GET', signal, incidentsPath);
+  },
+  detail: (id: string, signal: AbortSignal) =>
+    request<IncidentDetail>('/' + encodeURIComponent(id), undefined, 'GET', signal, incidentsPath),
+  update: (id: string, action: 'acknowledge' | 'resolve', signal: AbortSignal) =>
+    request<IncidentDetail>('/' + encodeURIComponent(id) + '/' + action, {}, 'POST', signal, incidentsPath),
+};
 export const huntApi = {
+  priorityCases: (assetUid?: string, signal?: AbortSignal) =>
+    request<PriorityCaseQueue>(
+      "/priority-cases" + (assetUid ? "?" + new URLSearchParams({ assetUid }) : ""),
+      undefined, "GET", signal,
+    ),
+  startPriorityInvestigation: (id: string, signal?: AbortSignal) =>
+    request<{ id: string }>(`/priority-cases/${encodeURIComponent(id)}/investigation`, {}, "POST", signal),
   findingEvidence: (id: string) =>
     request<HuntEpisodeDetail>(`/findings/${encodeURIComponent(id)}`),
   findingProofs: (id: string, kind: "occurrences" | "merges", before: number) =>
@@ -434,8 +530,8 @@ export const huntApi = {
       signal,
     ),
   resources: (kind: string) => request<HuntResource[]>(`/resources/${kind}`),
-  resource: (kind: string, id: string) =>
-    request<HuntResource>(`/resources/${kind}/${encodeURIComponent(id)}`),
+  resource: (kind: string, id: string, signal?: AbortSignal) =>
+    request<HuntResource>(`/resources/${kind}/${encodeURIComponent(id)}`, undefined, "GET", signal),
   caseWorkflow: (id: string) =>
     request<HuntCaseWorkflow>(
       `/investigations/${encodeURIComponent(id)}/workflow`,

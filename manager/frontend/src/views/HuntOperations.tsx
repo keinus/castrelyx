@@ -1,24 +1,27 @@
-import { useCallback, useEffect, useState } from "react";
-import {
-  huntApi,
-  type HuntFinding,
-  type HuntResource,
-  type HuntRuleRuntime,
-} from "../lib/huntApi";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { huntApi, type HuntResource } from "../lib/huntApi";
 import type { Role } from "../lib/types";
 import { HuntStoragePanel } from "./HuntStoragePanel";
 import { HuntExceptionsPanel } from "./HuntExceptions";
 import { HuntEpisodeEvidence } from "./HuntEpisodeEvidence";
+import { HuntField, HuntHelp } from "./HuntHelp";
 
-const lookupNames = [
-  "trusted_scanners",
-  "internal_networks",
-  "approved_dns",
-  "approved_services",
-  "business_hours",
-  "trusted_processes",
-  "protected_paths",
-];
+const lookupHelp: Record<string, string> = {
+  trusted_scanners: "조직에서 승인한 점검 시스템의 IP 주소를 한 줄에 하나씩 입력하세요.",
+  internal_networks: "조직 내부 네트워크의 CIDR 대역을 한 줄에 하나씩 입력하세요.",
+  approved_dns: "조직에서 승인한 DNS 서버 주소를 한 줄에 하나씩 입력하세요.",
+  approved_services: "조직에서 승인한 서비스의 목적지 포트 번호를 한 줄에 하나씩 입력하세요.",
+  business_hours: "업무 시작·종료 시간을 9-18 형식으로 입력하세요. Asia/Seoul 시간대를 사용합니다.",
+  trusted_processes: "조직에서 신뢰하는 실행 파일 이름이나 경로를 한 줄에 하나씩 입력하세요.",
+  protected_paths: "변경 여부를 확인할 보호 경로를 한 줄에 하나씩 입력하세요.",
+};
+const lookupNames = Object.keys(lookupHelp);
+const indicatorHelp: Record<string, string> = {
+  domain: "로그와 대조할 도메인 이름을 입력하세요. 예로 example.com이 있습니다.",
+  ip: "로그와 대조할 IP 주소 하나를 입력하세요. 예로 192.0.2.10이 있습니다.",
+  sha256: "파일의 SHA-256 해시를 16진수 64자로 입력하세요.",
+  tls_fingerprint: "수집 로그에서 대조할 TLS 지문 값을 입력하세요.",
+};
 const time = (value: unknown) =>
   value
     ? new Date(String(value)).toLocaleString("ko-KR", { hour12: false })
@@ -39,6 +42,82 @@ const labels: Record<string, string> = {
   VERSION_MISMATCH: "정의 변경 · 재관찰 필요",
 };
 
+const loadLookups = () => huntApi.resources("lookup");
+const loadIndicators = () => huntApi.resources("indicator");
+
+type OperationalRead<T> =
+  | { status: "loading"; data: T | null }
+  | { status: "ready"; data: T }
+  | { status: "failed"; data: T | null; error: string };
+
+function useOperationalRead<T>(request: () => Promise<T>) {
+  const [result, setResult] = useState<OperationalRead<T>>({
+    status: "loading",
+    data: null,
+  });
+  const latestRequest = useRef(0);
+  const refresh = useCallback(async () => {
+    const current = ++latestRequest.current;
+    setResult(({ data }) => ({ status: "loading", data }));
+    try {
+      const data = await request();
+      if (current === latestRequest.current) {
+        setResult({ status: "ready", data });
+      }
+    } catch (cause) {
+      if (current === latestRequest.current) {
+        const error = cause instanceof Error ? cause.message : "";
+        setResult(({ data }) => ({ status: "failed", data, error }));
+      }
+    }
+  }, [request]);
+  useEffect(() => {
+    void refresh();
+    return () => {
+      latestRequest.current++;
+    };
+  }, [refresh]);
+  return { result, refresh };
+}
+
+function OperationalReadStatus({
+  result,
+  refresh,
+  name,
+  subject,
+}: {
+  result: OperationalRead<unknown>;
+  refresh: () => Promise<void>;
+  name: string;
+  subject: string;
+}) {
+  if (result.status === "ready") return null;
+  const snapshot =
+    result.data === null ? "" : " 마지막으로 확인한 자료를 표시합니다.";
+  if (result.status === "loading") {
+    return (
+      <p className="hw-help" role="status">
+        {subject} 불러오는 중입니다.{snapshot}
+      </p>
+    );
+  }
+  return (
+    <div className="hw-feedback hw-error">
+      <span role="alert">
+        {subject} 불러오지 못했습니다.{result.error && ` ${result.error}`}
+        {snapshot}
+      </span>
+      <button
+        type="button"
+        aria-label={`${name} 다시 시도`}
+        onClick={() => void refresh()}
+      >
+        다시 시도
+      </button>
+    </div>
+  );
+}
+
 export function HuntOperations({
   role,
   rules,
@@ -48,14 +127,17 @@ export function HuntOperations({
   rules: HuntResource[];
   reload: () => Promise<void>;
 }) {
-  const [runtime, setRuntime] = useState<HuntRuleRuntime[]>([]);
-  const [findings, setFindings] = useState<HuntFinding[]>([]);
+  const runtimeRead = useOperationalRead(huntApi.runtime);
+  const findingsRead = useOperationalRead(huntApi.findings);
+  const coverageRead = useOperationalRead(huntApi.coverage);
+  const lookupsRead = useOperationalRead(loadLookups);
+  const indicatorsRead = useOperationalRead(loadIndicators);
+  const runtime = runtimeRead.result.data;
+  const findings = findingsRead.result.data;
+  const coverage = coverageRead.result.data;
+  const lookups = lookupsRead.result.data;
+  const indicators = indicatorsRead.result.data;
   const [selectedFinding, setSelectedFinding] = useState<string | null>(null);
-  const [coverage, setCoverage] = useState<Record<string, string | number>[]>(
-    [],
-  );
-  const [lookups, setLookups] = useState<HuntResource[]>([]);
-  const [indicators, setIndicators] = useState<HuntResource[]>([]);
   const [lookupName, setLookupName] = useState(lookupNames[0]);
   const [lookupDraft, setLookupDraft] = useState<{
     name: string;
@@ -65,7 +147,7 @@ export function HuntOperations({
     lookupDraft?.name === lookupName
       ? lookupDraft.values
       : ((
-          lookups.find((item) => item.title === lookupName)?.body.values as
+          lookups?.find((item) => item.title === lookupName)?.body.values as
             | string[]
             | undefined
         )?.join("\n") ?? "");
@@ -80,37 +162,23 @@ export function HuntOperations({
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const admin = role === "ADMIN";
-  const load = useCallback(async () => {
-    const results = await Promise.allSettled([
-      huntApi.runtime(),
-      huntApi.findings(),
-      huntApi.coverage(),
-      huntApi.resources("lookup"),
-      huntApi.resources("indicator"),
+  async function refresh() {
+    await Promise.all([
+      runtimeRead.refresh(),
+      findingsRead.refresh(),
+      coverageRead.refresh(),
+      lookupsRead.refresh(),
+      indicatorsRead.refresh(),
+      reload(),
     ]);
-    if (results[0].status === "fulfilled") setRuntime(results[0].value);
-    if (results[1].status === "fulfilled") setFindings(results[1].value);
-    if (results[2].status === "fulfilled") setCoverage(results[2].value);
-    if (results[3].status === "fulfilled") setLookups(results[3].value);
-    if (results[4].status === "fulfilled") setIndicators(results[4].value);
-    const failure = results.find((result) => result.status === "rejected");
-    if (failure?.status === "rejected")
-      setError(
-        failure.reason instanceof Error
-          ? failure.reason.message
-          : "운영 상태를 불러오지 못했습니다.",
-      );
-  }, []);
-  useEffect(() => {
-    void load();
-  }, [load]);
+  }
   async function action(operation: () => Promise<unknown>, message: string) {
     setBusy(true);
     setError("");
     setNotice("");
     try {
       await operation();
-      await Promise.all([load(), reload()]);
+      await refresh();
       setNotice(message);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
@@ -148,7 +216,15 @@ export function HuntOperations({
             type="button"
             disabled={busy}
             onClick={() => {
-              void action(async () => {}, "운영 상태를 갱신했습니다.");
+              setError("");
+              setNotice("");
+              void refresh().catch((cause: unknown) => {
+                setError(
+                  cause instanceof Error
+                    ? cause.message
+                    : "탐지 규칙을 새로고침하지 못했습니다.",
+                );
+              });
             }}
           >
             상태 새로고침
@@ -159,6 +235,11 @@ export function HuntOperations({
           발행합니다. 활성화 조건: 7일 관찰과 필수 데이터가 갖춰진 정상 완료
           10회.
         </p>
+        <OperationalReadStatus
+          {...runtimeRead}
+          name="규칙 실행 상태"
+          subject="규칙 실행 상태를"
+        />
         <div className="hw-table-wrap">
           <table>
             <thead>
@@ -172,9 +253,10 @@ export function HuntOperations({
             </thead>
             <tbody>
               {rules.map((rule) => {
-                const run = runtime.find((item) => item.rule_id === rule.id);
+                const run = runtime?.find((item) => item.rule_id === rule.id);
                 const state = String(rule.body.state);
                 const eligible =
+                  runtimeRead.result.status === "ready" &&
                   !!run?.observed_since &&
                   Date.parse(run.observed_since) <=
                     Date.now() - 7 * 86_400_000 &&
@@ -190,10 +272,14 @@ export function HuntOperations({
                     <td>{labels[state] ?? state}</td>
                     <td>
                       {time(run?.observed_since)}
-                      <small>정상 완료 {run?.ready_runs ?? 0}회</small>
+                      {runtime && (
+                        <small>정상 완료 {run?.ready_runs ?? 0}회</small>
+                      )}
                     </td>
                     <td>
-                      {labels[run?.last_state ?? "IDLE"] ?? run?.last_state}
+                      {runtime
+                        ? (labels[run?.last_state ?? "IDLE"] ?? run?.last_state)
+                        : "—"}
                       <small>{time(run?.last_finished_at)}</small>
                       {run?.last_error && <small>{run.last_error}</small>}
                     </td>
@@ -258,9 +344,18 @@ export function HuntOperations({
       </section>
       <section className="data-panel">
         <div className="panel-heading">
-          <h3>반복 실행의 조사 후보 · 최근 {findings.length}개</h3>
+          <h3>
+            반복 실행의 조사 후보
+            {findingsRead.result.status === "ready" &&
+              ` · 최근 ${findingsRead.result.data.length}개`}
+          </h3>
           <span>일치 결과의 침해 여부는 조사에서 판정하세요.</span>
         </div>
+        <OperationalReadStatus
+          {...findingsRead}
+          name="조사 후보"
+          subject="조사 후보를"
+        />
         <div className="hw-table-wrap">
           <table>
             <thead>
@@ -271,7 +366,7 @@ export function HuntOperations({
               </tr>
             </thead>
             <tbody>
-              {findings.map((item) => (
+              {findings?.map((item) => (
                 <tr key={item.id}>
                   <td>
                     {item.scenarioId}
@@ -302,7 +397,7 @@ export function HuntOperations({
               ))}
             </tbody>
           </table>
-          {!findings.length && (
+          {findingsRead.result.status === "ready" && !findings?.length && (
             <p className="hw-help">
               기록된 조사 후보가 없습니다. 규칙의 최근 실행 상태도 함께
               확인하세요.
@@ -320,7 +415,15 @@ export function HuntOperations({
       )}
       <div className="hw-config-grid">
         <section className="data-panel hw-config">
-          <h3>조직 룩업</h3>
+          <h3 className="hw-label-with-help">
+            조직 룩업
+            <HuntHelp label="조직 룩업">가설 검증에 쓰는 조직의 주소, 포트, 업무시간 등 운영 기준 목록입니다.</HuntHelp>
+          </h3>
+          <OperationalReadStatus
+            {...lookupsRead}
+            name="조직 룩업"
+            subject="조직 룩업을"
+          />
           <p>
             주소·경로·포트는 한 줄에 하나씩 입력하세요. 업무시간은 Asia/Seoul
             기준 9-18 형식입니다.
@@ -328,6 +431,7 @@ export function HuntOperations({
           <form
             onSubmit={(event) => {
               event.preventDefault();
+              if (!admin || busy || lookupsRead.result.status !== "ready") return;
               void action(async () => {
                 await huntApi.save(
                   "lookup",
@@ -343,16 +447,14 @@ export function HuntOperations({
                     ],
                   },
                   true,
-                  lookups.find((item) => item.title === lookupName),
+                  lookups?.find((item) => item.title === lookupName),
                 );
                 setLookupDraft(null);
               }, "룩업을 저장했습니다.");
             }}
           >
-            <label>
-              룩업 종류
+            <HuntField label="룩업 종류" help="조회하거나 편집할 조직 기준 목록을 선택하세요. 종류를 바꾸면 선택한 목록의 저장된 값이 표시됩니다.">
               <select
-                aria-label="룩업 종류"
                 value={lookupName}
                 onChange={(event) => {
                   setLookupDraft(null);
@@ -363,14 +465,12 @@ export function HuntOperations({
                   <option key={name}>{name}</option>
                 ))}
               </select>
-            </label>
-            <label>
-              룩업 값
+            </HuntField>
+            <HuntField label="룩업 값" help={lookupHelp[lookupName]}>
               <textarea
-                aria-label="룩업 값"
                 rows={6}
                 value={lookupValues}
-                disabled={!admin}
+                disabled={!admin || lookupsRead.result.status !== "ready"}
                 onChange={(event) => {
                   setLookupDraft({
                     name: lookupName,
@@ -379,16 +479,22 @@ export function HuntOperations({
                 }}
                 required
               />
-            </label>
+            </HuntField>
             {admin && (
-              <button type="submit" disabled={busy}>
+              <button
+                type="submit"
+                disabled={busy || lookupsRead.result.status !== "ready"}
+              >
                 룩업 저장
               </button>
             )}
           </form>
         </section>
         <section className="data-panel hw-config">
-          <h3>IOC 관리</h3>
+          <h3 className="hw-label-with-help">
+            IOC 관리
+            <HuntHelp label="IOC 관리">IOC는 조사 단서가 되는 IP, 도메인, 파일 해시, TLS 지문입니다. 등록한 값을 수집 로그와 대조합니다.</HuntHelp>
+          </h3>
           <p>
             출처·신뢰도·만료 시각을 보관합니다. 만료되거나 사용 해제한 IOC는
             다음 실행부터 제외합니다.
@@ -418,8 +524,7 @@ export function HuntOperations({
               );
             }}
           >
-            <label>
-              유형
+            <HuntField label="유형" help="비교할 위협 지표의 종류를 선택하세요. 유형에 따라 IOC 값의 입력 형식이 바뀝니다.">
               <select
                 aria-label="IOC 유형"
                 disabled={!admin}
@@ -431,19 +536,16 @@ export function HuntOperations({
                 <option value="sha256">SHA-256</option>
                 <option value="tls_fingerprint">TLS 지문</option>
               </select>
-            </label>
-            <label>
-              IOC 값
+            </HuntField>
+            <HuntField label="IOC 값" help={indicatorHelp[iocType] ?? "선택한 유형에 해당하는 지표 값 하나를 입력하세요."}>
               <input
-                aria-label="IOC 값"
                 disabled={!admin}
                 value={iocValue}
                 onChange={(event) => setIocValue(event.target.value)}
                 required
               />
-            </label>
-            <label>
-              출처
+            </HuntField>
+            <HuntField label="출처" help="지표의 근거를 추적할 수 있도록 제공 기관, 피드 또는 내부 조사 이름을 적으세요.">
               <input
                 aria-label="IOC 출처"
                 disabled={!admin}
@@ -452,10 +554,9 @@ export function HuntOperations({
                 required
                 maxLength={240}
               />
-            </label>
+            </HuntField>
             <div className="hw-case-selects">
-              <label>
-                신뢰도
+              <HuntField label="신뢰도" help="지표 출처와 검증 근거를 바탕으로 0~100 범위의 점수를 입력하세요.">
                 <input
                   aria-label="IOC 신뢰도"
                   type="number"
@@ -467,9 +568,8 @@ export function HuntOperations({
                     setIocConfidence(Number(event.target.value))
                   }
                 />
-              </label>
-              <label>
-                저장 후 유효 기간(일)
+              </HuntField>
+              <HuntField label="저장 후 유효 기간(일)" help="저장 시점부터 지표를 유효하게 유지할 일수입니다. 1~365일을 입력하세요.">
                 <input
                   aria-label="IOC 유효 기간"
                   type="number"
@@ -479,17 +579,16 @@ export function HuntOperations({
                   value={iocDays}
                   onChange={(event) => setIocDays(Number(event.target.value))}
                 />
-              </label>
+              </HuntField>
             </div>
-            <label>
+            <HuntField label="헌팅에 사용" checkbox help="체크한 지표는 유효 기간 동안 IOC를 대조하는 헌팅에 포함됩니다.">
               <input
                 type="checkbox"
                 disabled={!admin}
                 checked={iocEnabled}
                 onChange={(event) => setIocEnabled(event.target.checked)}
               />
-              헌팅에 사용
-            </label>
+            </HuntField>
             {admin && (
               <div className="hw-card-actions">
                 <button type="submit" disabled={busy}>
@@ -507,8 +606,17 @@ export function HuntOperations({
       </div>
       <section className="data-panel">
         <div className="panel-heading">
-          <h3>등록 IOC · 최근 {indicators.length}개</h3>
+          <h3>
+            등록 IOC
+            {indicatorsRead.result.status === "ready" &&
+              ` · 최근 ${indicatorsRead.result.data.length}개`}
+          </h3>
         </div>
+        <OperationalReadStatus
+          {...indicatorsRead}
+          name="등록 IOC"
+          subject="등록 IOC를"
+        />
         <div className="hw-table-wrap">
           <table>
             <thead>
@@ -520,7 +628,7 @@ export function HuntOperations({
               </tr>
             </thead>
             <tbody>
-              {indicators.map((item) => (
+              {indicators?.map((item) => (
                 <tr key={item.id}>
                   <td>
                     {String(item.body.type)}
@@ -556,6 +664,11 @@ export function HuntOperations({
           <h3>수집 가시성 · 최근 24시간</h3>
           <span>0건과 미수집을 구분해 확인하세요.</span>
         </div>
+        <OperationalReadStatus
+          {...coverageRead}
+          name="수집 가시성"
+          subject="수집 가시성을"
+        />
         <div className="hw-table-wrap">
           <table>
             <thead>
@@ -568,7 +681,7 @@ export function HuntOperations({
               </tr>
             </thead>
             <tbody>
-              {coverage.map((item, index) => (
+              {coverage?.map((item, index) => (
                 <tr key={index}>
                   <td>{item.source_id}</td>
                   <td>
@@ -584,7 +697,7 @@ export function HuntOperations({
               ))}
             </tbody>
           </table>
-          {!coverage.length && (
+          {coverageRead.result.status === "ready" && !coverage?.length && (
             <p className="hw-help">
               수집 상태를 확인할 데이터가 없습니다. 저장소 연결과 원천 수집을
               확인하세요.

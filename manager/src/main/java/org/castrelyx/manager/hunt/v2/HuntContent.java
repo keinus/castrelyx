@@ -55,9 +55,13 @@ final class HuntContent {
       switch (type) {
         case "ip" -> validateIp(value);
         case "domain" -> {
-          if (value.length() > 253
-              || !value.matches("(?i)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9-]{2,63}"))
+          if (PriorityHuntIntel.requiresExplicitAce(value))
+            throw new IllegalArgumentException("이 도메인은 ASCII Punycode(xn--) 형식으로 등록하세요.");
+          try {
+            PriorityHuntIntel.canonical(type, value);
+          } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("도메인 IOC를 확인하세요.");
+          }
         }
         case "sha256" -> {
           if (!value.matches("(?i)[a-f0-9]{64}"))

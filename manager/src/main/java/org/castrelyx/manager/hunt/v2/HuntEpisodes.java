@@ -240,8 +240,9 @@ public class HuntEpisodes {
           target);
     }
     db.update(
-        "update alert_instances set state_key=?,first_seen_at=?,last_seen_at=? where id=?",
+        "update alert_instances set state_key=?,origin_id=?,first_seen_at=?,last_seen_at=? where id=?",
         id,
+        "hunt-finding:" + id,
         ts(first),
         ts(last),
         target);

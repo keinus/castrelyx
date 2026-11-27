@@ -30,6 +30,7 @@ import { api } from '../lib/api';
 import type {
   AgentDashboard,
   AgentLogEvent,
+  AgentServiceState,
   AlertRow,
   Asset,
   AssetMetricDetail,
@@ -322,7 +323,7 @@ export function OverviewView({
     });
     if (!matchingAlert || !onAcknowledgeAlert) {
       setToast(`${selectedAsset.name}에 연결된 활성 알림을 알림 센터에서 확인합니다.`);
-      onNavigate?.('alerts');
+      onNavigate?.('operational-alerts');
       return;
     }
     try {
@@ -336,10 +337,6 @@ export function OverviewView({
 
   const coverage = buildCoverage(managedAssets, events);
   const mergedTraffic = mergeTrafficRows([trafficRows, summary.trafficTopInterfaces ?? []]);
-  const selectedEvents = events
-    .filter((event) => event.assetUid === selectedAsset?.assetUid)
-    .sort(sortEventsNewestFirst)
-    .slice(0, 5);
 
   return (
     <section className="overview-action-rail command-overview" aria-label="SOC 및 NMS 운영 대시보드">
@@ -388,14 +385,17 @@ export function OverviewView({
         />
         <div className="ar-resource-lower-grid">
           <Inspector
+            key={inspectedAsset?.assetUid}
             asset={inspectedAsset}
             row={selectedRow}
             detail={selectedDetail}
-            recentEvents={selectedEvents}
+            range={range}
+            refreshToken={detailRefreshToken}
             traffic={mergedTraffic}
             acknowledged={selectedAsset ? acknowledged.has(selectedAsset.assetUid) : false}
             onInvestigate={investigateSelected}
             onAcknowledge={() => void acknowledgeSelected()}
+            onOpenOperationalAlerts={onNavigate ? () => onNavigate('operational-alerts') : undefined}
           />
           <EventPanel events={events} onOpenAll={() => onNavigate?.('agentLogs')} />
         </div>
@@ -742,21 +742,26 @@ function Inspector({
   asset,
   row,
   detail,
-  recentEvents,
+  range,
+  refreshToken,
   traffic,
   acknowledged,
   onInvestigate,
-  onAcknowledge
+  onAcknowledge,
+  onOpenOperationalAlerts
 }: {
   asset: AssetMetricSummary | null;
   row: PriorityRow | null;
   detail: AssetMetricDetail | null;
-  recentEvents: AgentLogEvent[];
+  range: RangeValue;
+  refreshToken: number;
   traffic: InterfaceTraffic[];
   acknowledged: boolean;
   onInvestigate: () => void;
   onAcknowledge: () => void;
+  onOpenOperationalAlerts?: () => void;
 }) {
+  const [showFailedServices, setShowFailedServices] = useState(false);
   if (!asset || !row) {
     return (
       <aside id={assetInspectorId} className="ar-panel ar-inspector ar-resource-detail ar-inspector-empty">
@@ -770,8 +775,9 @@ function Inspector({
   const assetTrafficRows = [...(detail?.interfaces?.length ? detail.interfaces : traffic.filter((item) => item.assetUid === asset.assetUid))]
     .sort((left, right) => totalTraffic(right) - totalTraffic(left));
   const primaryInterface = assetTrafficRows[0];
-  const failedServices = detail?.services?.filter((service) => !isHealthyService(service.status)).length
-    ?? safeNumber(asset.security?.failedServices);
+  const serviceReason = row.reasons.find(reason => reason.code === 'failed_service');
+  const failedServices = serviceReason?.observations ?? detail?.services?.filter(service => isFailedService(service.status)) ?? [];
+  const failedCount = asset.security?.failedServices ?? failedServices.length;
   const downInterfaces = detail?.interfaceStates?.filter((item) => !isHealthyInterface(item.operStatus ?? item.status)).length
     ?? safeNumber(asset.security?.interfacesDown ?? asset.signals?.interfacesDown);
   const processes = detail?.processes?.length ?? 0;
@@ -803,11 +809,22 @@ function Inspector({
         <Metric label="TEMP" value={metrics.temperatureCelsius} suffix="°C" />
       </div>
       <div className="ar-state-grid">
-        <StateValue label="서비스 실패" value={failedServices} danger={failedServices > 0} />
+        {failedCount > 0 ? (
+          <button type="button" className="ar-state-value ar-service-toggle" aria-label={`서비스 실패 ${failedCount}건`}
+            aria-expanded={showFailedServices} aria-controls="operations-failed-services"
+            onClick={() => setShowFailedServices(current => !current)}>
+            <span>서비스 실패</span><strong>{failedCount} <ChevronDown size={13} aria-hidden="true" /></strong>
+          </button>
+        ) : <StateValue label="서비스 실패" value={0} />}
         <StateValue label="인터페이스 다운" value={downInterfaces} danger={downInterfaces > 0} />
         <StateValue label="프로세스" value={processes} />
         <StateValue label="소켓" value={sockets} />
         <StateValue label="리슨닝" value={listening} />
+      </div>
+      <div id="operations-failed-services" hidden={!showFailedServices || failedCount === 0}>
+        {showFailedServices && failedCount > 0 ? (
+          <FailedServices assetUid={asset.assetUid} services={failedServices} onOpenAlerts={onOpenOperationalAlerts} />
+        ) : null}
       </div>
       <div className="cc-inspector-evidence">
         <div className="ar-inspector-section">
@@ -829,14 +846,8 @@ function Inspector({
           </div>
         </div>
         <div className="ar-inspector-section ar-recent-events">
-          <div className="ar-section-title"><h4>최근 이벤트</h4><span>최신순</span></div>
-          {recentEvents.length ? recentEvents.map((event, index) => (
-            <div className="ar-mini-event" key={`${event.observedAt ?? event.eventTime}-${event.eventType}-${index}`}>
-              <time>{formatTime(event.observedAt ?? event.eventTime)}</time>
-              <SeverityIcon severity={eventSeverity(event)} size={16} />
-              <span>{event.eventType ?? event.eventCategory ?? 'event'}</span>
-            </div>
-          )) : <div className="ar-inline-empty">최근 경고 이벤트가 없습니다.</div>}
+          <div className="ar-section-title"><h4>최근 이벤트</h4><span>최신 5건</span></div>
+          <AssetEventList key={range} assetUid={asset.assetUid} range={range} refreshToken={refreshToken} />
         </div>
       </div>
       <div className="ar-inspector-actions">
@@ -845,6 +856,80 @@ function Inspector({
       </div>
     </aside>
   );
+}
+
+function FailedServices({ assetUid, services, onOpenAlerts }: {
+  assetUid: string;
+  services: AgentServiceState[];
+  onOpenAlerts?: () => void;
+}) {
+  const [selected, setSelected] = useState<string>();
+  return (
+    <section className="ar-inspector-section ar-failed-services" aria-label="실패 서비스">
+      <div className="ar-section-title">
+        <h4>실패 서비스</h4>
+        {onOpenAlerts ? <button type="button" className="ar-service-alert-link" onClick={onOpenAlerts}>운영 알림 보기 <ArrowRight size={13} aria-hidden="true" /></button> : null}
+      </div>
+      {services.length ? (
+        <ul>
+          {services.map(({ name, displayName, status, observedAt }, index) => (
+            <li key={name ?? index}>
+              {name ? (
+                <button type="button" className="ar-service-row" aria-expanded={selected === name}
+                  onClick={() => setSelected(current => current === name ? undefined : name)}>
+                  <span>{name}</span><ChevronDown size={14} aria-hidden="true" />
+                </button>
+              ) : <strong>서비스 이름 미수집</strong>}
+              <div className="ar-status-evidence-values">
+                {status ? <span>수집 상태 {status}</span> : null}
+                {displayName && displayName !== name ? <span>{displayName}</span> : null}
+                {observedAt ? <time dateTime={observedAt}>마지막 관측 {formatObservationTime(observedAt)}</time> : null}
+              </div>
+              {name && selected === name ? <div className="ar-service-logs">
+                <p>서비스 이름이 포함된 최근 24시간 로그</p>
+                <AssetEventList key={name} assetUid={assetUid} range="24h" query={name} />
+              </div> : null}
+            </li>
+          ))}
+        </ul>
+      ) : <p className="ar-inline-empty">실패 서비스 상세를 불러오지 못했습니다.</p>}
+    </section>
+  );
+}
+
+function AssetEventList({ assetUid, range, refreshToken = 0, query = '' }: {
+  assetUid: string;
+  range: RangeValue;
+  refreshToken?: number;
+  query?: string;
+}) {
+  const [result, setResult] = useState<AgentLogEvent[] | 'error' | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.agentLogs(range, 'ALL', 5, assetUid, 'ALL', query, controller.signal)
+      .then(events => {
+        if (!controller.signal.aborted) setResult([...events].sort(sortEventsNewestFirst).slice(0, 5));
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setResult('error');
+      });
+    return () => controller.abort();
+  }, [assetUid, query, range, refreshToken]);
+
+  if (result === null) return <p className="ar-inline-empty" role="status">로그를 불러오는 중입니다.</p>;
+  if (result === 'error') return <p className="ar-inline-empty" role="status">로그를 불러오지 못했습니다.</p>;
+  if (result.length === 0) return <p className="ar-inline-empty">{query ? '이 서비스 이름으로 수집된 로그가 없습니다.' : '선택한 시간 범위에 수집된 이벤트가 없습니다.'}</p>;
+  return result.map((event, index) => {
+    const at = event.observedAt ?? event.eventTime;
+    const severity = eventSeverity(event);
+    return (
+      <div className={`ar-mini-event ${severity.toLowerCase()}`} key={`${event.sourceType}-${event.sourceId}-${event.logKey ?? `${at}-${index}`}`}>
+        <time dateTime={at}>{formatTime(at)}</time>
+        <SeverityIcon severity={severity} size={16} />
+        <span>{event.message?.trim() || '메시지 본문 미수집'}</span>
+      </div>
+    );
+  });
 }
 
 function AssetStatusEvidence({ row }: { row: PriorityRow }) {
@@ -877,9 +962,11 @@ function AssetStatusEvidence({ row }: { row: PriorityRow }) {
                   {criterion && evidence ? <span>{level ? `${level} ` : ''}기준 {criterion} {evidence.operator === 'gt' ? '초과' : '이상'}</span> : null}
                   {lastSeen ? <time dateTime={lastSeen}>마지막 수집 {formatObservationTime(lastSeen)}</time> : null}
                 </div>
+                {reason.code === 'failed_service' && reason.detail ? <p className="ar-status-evidence-values">{reason.detail}</p> : null}
                 {reason.observations?.map((observation, observationIndex) => (
                   <div className="ar-status-evidence-values" key={observationIndex}>
                     {observation.name ? <span>{observation.name}</span> : null}
+                    {observation.status ? <span>{observation.status}</span> : null}
                     {observation.observedAt ? (
                       <time dateTime={observation.observedAt}>마지막 관측 {formatObservationTime(observation.observedAt)}</time>
                     ) : null}
@@ -1258,8 +1345,8 @@ function sortEventsNewestFirst(left: AgentLogEvent, right: AgentLogEvent) {
   return Date.parse(right.observedAt ?? right.eventTime ?? '') - Date.parse(left.observedAt ?? left.eventTime ?? '');
 }
 
-function isHealthyService(status?: string) {
-  return ['active', 'running', 'started', 'up', 'ok'].includes((status ?? '').toLowerCase());
+function isFailedService(status?: string) {
+  return ['failed', 'error'].includes((status ?? '').trim().toLowerCase());
 }
 
 function isHealthyInterface(status?: string) {

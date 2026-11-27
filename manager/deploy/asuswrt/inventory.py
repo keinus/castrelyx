@@ -7,8 +7,9 @@ import re
 import shlex
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone, tzinfo
+from pathlib import Path
 from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
@@ -72,6 +73,43 @@ def parse_leases(text: str) -> list[dict]:
     return leases
 
 
+def link_arp_addresses(text: str, router: str) -> dict[str, str]:
+    rows = set()
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) != 6:
+            continue
+        ip, hardware, flags, mac, _, interface = fields
+        try:
+            address = ipaddress.IPv4Address(ip)
+            complete = hardware == "0x1" and int(flags, 16) & 2
+        except ValueError:
+            continue
+        if (not complete or not re.fullmatch(MAC, mac) or int(mac[:2], 16) & 1
+                or mac == "00:00:00:00:00:00" or address.is_unspecified or address.is_multicast
+                or address.is_loopback or address.is_link_local or ip == "255.255.255.255"):
+            continue
+        rows.add((ip, mac.lower(), interface))
+    router_rows = [(mac, interface) for ip, mac, interface in rows if ip == router]
+    if len(router_rows) != 1:
+        return {}
+
+    router_mac, lan = router_rows[0]
+    by_ip = defaultdict(set)
+    by_mac = defaultdict(set)
+    for ip, mac, interface in rows:
+        if interface == lan and ip != router and mac != router_mac:
+            by_ip[ip].add(mac)
+            by_mac[mac].add(ip)
+    result = {}
+    for mac, addresses in by_mac.items():
+        if len(addresses) == 1:
+            ip = next(iter(addresses))
+            if len(by_ip[ip]) == 1:
+                result[mac] = ip
+    return result
+
+
 def match(text: str, expression: str) -> str:
     result = re.search(expression, text, re.MULTILINE | re.IGNORECASE)
     return result[1].strip() if result else ""
@@ -82,8 +120,10 @@ def number(text: str, expression: str) -> int | None:
     return int(value) if value else None
 
 
-def parse_wireless(text: str, leases: list[dict]) -> dict:
+def parse_wireless(text: str, leases: list[dict], arp_by_mac: dict[str, str] | None = None) -> dict:
+    arp_by_mac = arp_by_mac or {}
     lease_by_mac = {lease["mac"]: lease for lease in leases}
+    leased_addresses = {lease["address"] for lease in leases}
     radios = []
     stations = []
     for radio in re.split(r"(?m)^RADIO ", text)[1:]:
@@ -109,18 +149,24 @@ def parse_wireless(text: str, leases: list[dict]) -> dict:
             if not re.fullmatch(MAC, mac):
                 continue
             lease = lease_by_mac.get(mac, {})
+            address = lease.get("address", "")
+            arp_address = arp_by_mac.get(mac, "")
+            from_arp = not address and bool(arp_address) and arp_address not in leased_addresses
             rssi = number(details, r"^(-?\d+)[ \t]*$")
             if rssi is None:
                 rssi = number(details, r"smoothed rssi:\s*(-?\d+)")
-            stations.append(dict(
+            station = dict(
                 interface=interface.strip(), ssid=ssid, mac=mac,
-                hostname=lease.get("hostname", ""), address=lease.get("address", ""),
+                hostname=lease.get("hostname", ""), address=arp_address if from_arp else address,
                 rssiDbm=rssi, state=match(details, r"^\s*state:[ \t]*(.+)$"),
                 txKbps=number(details, r"rate of last tx pkt:\s*(\d+)"),
                 rxKbps=number(details, r"rate of last rx pkt:\s*(\d+)"),
                 connectedSeconds=number(details, r"in network\s+(\d+)\s+seconds"),
                 raw=details.strip(),
-            ))
+            )
+            if from_arp:
+                station["addressSource"] = "arp"
+            stations.append(station)
     return dict(radios=radios, stations=stations)
 
 
@@ -290,7 +336,8 @@ def security_rows(text: str, host: str, observed: datetime, zone: tzinfo) -> lis
     return rows
 
 
-def inventory_data(sections: dict, connection_history: list[dict] | None = None) -> dict:
+def inventory_data(sections: dict, connection_history: list[dict] | None = None, *,
+                   router: str = "", arp: str = "", observed: datetime | None = None) -> dict:
     data = {}
 
     def value(key):
@@ -303,7 +350,9 @@ def inventory_data(sections: dict, connection_history: list[dict] | None = None)
     if available("dhcp"):
         data["dhcp"] = {"leases": leases}
     if available("wireless"):
-        wireless = parse_wireless(value("wireless"), leases)
+        at = utc_iso(observed or datetime.now(timezone.utc))
+        active_leases = [lease for lease in leases if not lease["expiresAt"] or lease["expiresAt"] > at]
+        wireless = parse_wireless(value("wireless"), active_leases, link_arp_addresses(arp, router))
         if wireless["radios"]:
             data["wireless"] = wireless
     if available("ipv6_mode", "ipv6_addresses", "ipv6_routes", "ipv6_neighbors"):
@@ -349,7 +398,11 @@ def main() -> int:
         observed = datetime.now(timezone.utc)
         sections = parse_sections(text)
         connection_history = []
-        data = inventory_data(sections, connection_history)
+        try:
+            arp = Path("/proc/net/arp").read_text(encoding="ascii")
+        except OSError:
+            arp = ""
+        data = inventory_data(sections, connection_history, router=host, arp=arp, observed=observed)
         security_available = sections.get("security", (1, ""))[0] == 0
         alerts = security_rows(sections["security"][1], host, observed, zone) if security_available else []
         added = 0

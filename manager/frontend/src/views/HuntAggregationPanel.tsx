@@ -1,5 +1,5 @@
 import { Button } from "../components/ui/button";
-import { Field, FieldGroup, FieldLabel } from "../components/ui/field";
+import { FieldGroup } from "../components/ui/field";
 import { NativeSelect } from "../components/ui/native-select";
 import {
   Table,
@@ -16,6 +16,15 @@ import type {
   HuntQueryV2,
 } from "../lib/huntApi";
 import { groupFilter } from "../lib/huntFilters";
+import { HuntField } from "./HuntHelp";
+import { huntFieldHelp } from "./huntHelpText";
+
+const metricHelp: Record<string, string> = {
+  count: "같은 필드 값 조합으로 묶인 이벤트의 수를 셉니다.",
+  distinct_hosts: "같은 조합에서 이벤트를 관측한 서로 다른 자산의 수를 셉니다.",
+  bytes_sent: "같은 조합에 속한 이벤트의 송신 바이트 값을 합산합니다.",
+  bytes_received: "같은 조합에 속한 이벤트의 수신 바이트 값을 합산합니다.",
+};
 
 const numeric = (value: number | undefined) =>
   value === undefined ? "—" : Number(value).toLocaleString("ko-KR");
@@ -64,10 +73,11 @@ export function HuntAggregationPanel({
       </div>
       <FieldGroup className="hw-aggregation-controls">
         {[0, 1, 2].map((index) => (
-          <Field key={index}>
-            <FieldLabel htmlFor={`hw-group-${index}`}>
-              {index === 0 ? "집계 필드" : `집계 필드 ${index + 1}`}
-            </FieldLabel>
+          <HuntField
+            key={index}
+            label={index === 0 ? "집계 필드" : `집계 필드 ${index + 1}`}
+            help={dimensions[index] ? huntFieldHelp(dimensions[index]) : "추가 필드를 선택하면 선택한 필드들의 값 조합별로 묶습니다."}
+          >
             <NativeSelect
               id={`hw-group-${index}`}
               value={dimensions[index] ?? ""}
@@ -87,10 +97,9 @@ export function HuntAggregationPanel({
                 </option>
               ))}
             </NativeSelect>
-          </Field>
+          </HuntField>
         ))}
-        <Field>
-          <FieldLabel htmlFor="hw-group-metric">집계 측정값</FieldLabel>
+        <HuntField label="집계 측정값" help={metricHelp[metric] ?? "조합별로 비교할 측정값을 선택하세요."}>
           <NativeSelect
             id="hw-group-metric"
             value={metric}
@@ -102,7 +111,7 @@ export function HuntAggregationPanel({
             <option value="bytes_sent">송신 바이트</option>
             <option value="bytes_received">수신 바이트</option>
           </NativeSelect>
-        </Field>
+        </HuntField>
         <Button type="button" onClick={onRun} disabled={busy}>
           집계 실행
         </Button>

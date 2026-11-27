@@ -175,6 +175,8 @@ class HuntEpisodesTest {
                 "select count(*) from alert_instances where status='MERGED'", Integer.class))
         .isEqualTo(1);
     assertThat(items(evidence.occurrences(root(), null, owner))).hasSize(3);
+    assertThat(db.queryForObject("select origin_id from alert_instances where status='ACTIVE'", String.class))
+        .isEqualTo("hunt-finding:" + root());
     for (var proof : items(evidence.occurrences(root(), null, owner)))
       assertThat(HuntWorkspace.hash((String) proof.get("evidenceJson")))
           .isEqualTo(proof.get("evidenceSha256"));

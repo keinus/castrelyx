@@ -18,6 +18,7 @@ import org.castrelyx.manager.asset.AssetType;
 import org.castrelyx.manager.config.ManagerProperties;
 import org.castrelyx.manager.telemetry.ClickHouseClient.DiskIo;
 import org.castrelyx.manager.telemetry.ClickHouseClient.MetricSample;
+import org.castrelyx.manager.telemetry.ClickHouseClient.ServiceState;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.client.ExpectedCount;
@@ -103,12 +104,14 @@ class AssetMetricsQueryServiceTest {
             .containsEntry("threshold", 600L).containsEntry("operator", "gt").containsEntry("unit", "seconds"));
     assertThat(reasons).filteredOn(reason -> "failed_service".equals(reason.get("code"))).singleElement()
         .satisfies(reason -> {
+          assertThat(reason).containsEntry("severity", "warning");
           assertThat(map(reason.get("evidence")))
               .containsEntry("value", 1L).containsEntry("threshold", 1L)
               .containsEntry("operator", "gte").containsEntry("unit", "count");
           assertThat(list(reason.get("observations"))).singleElement()
               .satisfies(observation -> assertThat(map(observation))
-                  .containsEntry("name", "nginx.service").containsEntry("observedAt", OBSERVED_AT.toString()));
+                  .containsEntry("name", "nginx.service").containsEntry("observedAt", OBSERVED_AT.toString())
+                  .containsEntry("status", "failed"));
         });
     assertThat(row).containsEntry("health", "critical");
 
@@ -207,6 +210,11 @@ class AssetMetricsQueryServiceTest {
   }
 
   private static class FakeClickHouseClient extends ClickHouseClient {
+    @Override
+    public List<ServiceState> queryServiceStates(String assetUid, boolean failuresOnly) {
+      return List.of(new ServiceState("nas", "nginx.service", "nginx.service", "NGINX web server", "failed", false, OBSERVED_AT));
+    }
+
     FakeClickHouseClient() {
       super(new ManagerProperties(
           "12345678901234567890123456789012",

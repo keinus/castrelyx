@@ -1,10 +1,12 @@
-import { ArrowUp, ArrowUpRight, ChevronDown, CircleHelp, Globe2, Laptop, Network, RefreshCw, Router, Search, Server, Waypoints, Wifi } from 'lucide-react';
+import { ArrowUp, ArrowUpRight, CircleHelp, Globe2, Laptop, Network, RefreshCw, Router, Search, Server, Waypoints, Wifi } from 'lucide-react';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/ui/native-select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ViewFrame } from '../components/ViewFrame';
+import { DeviceTopologyGraph } from './DeviceTopologyGraph';
+import type { Point } from './TopologyCanvas';
 import { api } from '../lib/api';
 import { buildTopology, filterTopology, nodeMatches, searchTopologyAssets, topologyFreshness, topologySectionLabels, type TopologyNode, type TopologySections } from '../lib/networkTopology';
 import type { AlertRow, Asset, AssetMetricSummary, InterfaceTraffic } from '../lib/types';
@@ -37,32 +39,34 @@ function setRouterUrl(uid: string) {
   if (url.href !== window.location.href) window.history.replaceState(null, '', url);
 }
 
-export default function NetworkTopologyView({ assets, alerts, onOpenAsset }: {
-  assets: Asset[]; alerts: AlertRow[]; onOpenAsset: (assetUid: string) => void;
+export default function NetworkTopologyView({ assets, alerts, username, onOpenAsset }: {
+  assets: Asset[]; alerts: AlertRow[]; username: string; onOpenAsset: (assetUid: string) => void;
 }) {
-  const [tab, setTab] = useState(() => new URLSearchParams(window.location.search).get('topology') === 'logical' ? 'logical' : 'devices');
+  const [tab, setTab] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('topology') === 'devices' || (!params.has('topology') && params.has('router')) ? 'devices' : 'logical';
+  });
 
   return <Tabs className={`topology-tabs ${tab === 'logical' ? 'is-logical' : ''}`} value={tab} onValueChange={value => {
     setTab(value);
     const url = new URL(window.location.href);
-    if (value === 'logical') url.searchParams.set('topology', 'logical');
-    else url.searchParams.delete('topology');
+    url.searchParams.set('topology', value);
     window.history.replaceState(null, '', url);
   }}>
     <ViewFrame title="네트워크 토폴로지" className="topology-page" actions={<TabsList className="topology-view-tabs" aria-label="토폴로지 보기">
-      <TabsTrigger value="devices">장비 연결도</TabsTrigger>
       <TabsTrigger value="logical">논리적 연결도</TabsTrigger>
+      <TabsTrigger value="devices">장비 연결도</TabsTrigger>
     </TabsList>}>
-      <TabsContent value="devices"><DeviceTopologyView assets={assets} alerts={alerts} onOpenAsset={onOpenAsset} /></TabsContent>
+      <TabsContent value="devices"><DeviceTopologyView assets={assets} alerts={alerts} username={username} onOpenAsset={onOpenAsset} /></TabsContent>
       <TabsContent value="logical" className="topology-logical-panel"><Suspense fallback={<p className="topology-notice" role="status">논리적 연결도를 불러오는 중입니다.</p>}>
-        <LogicalTopologyView assets={assets} />
+        <LogicalTopologyView assets={assets} username={username} />
       </Suspense></TabsContent>
     </ViewFrame>
   </Tabs>;
 }
 
-function DeviceTopologyView({ assets, alerts, onOpenAsset }: {
-  assets: Asset[]; alerts: AlertRow[]; onOpenAsset: (assetUid: string) => void;
+function DeviceTopologyView({ assets, alerts, username, onOpenAsset }: {
+  assets: Asset[]; alerts: AlertRow[]; username: string; onOpenAsset: (assetUid: string) => void;
 }) {
   const inventory = useRemoteData(loadInventory, '공유기 수집 정보에 연결할 수 없습니다.');
   const metrics = useRemoteData(loadMetrics, '자산 메트릭을 불러오지 못했습니다.');
@@ -119,13 +123,14 @@ function DeviceTopologyView({ assets, alerts, onOpenAsset }: {
       {errors.length > 0 && <p className="topology-notice is-warning" role="alert">
         {errors.map(source => source.error).join(' ')}{errors.some(source => source.data) && ' 마지막 조회 결과가 표시됩니다.'}
       </p>}
-      <TopologyWorkspace key={activeRouter?.assetUid ?? 'none'} router={activeRouter} assets={assets} sections={sections}
+      <TopologyWorkspace key={activeRouter?.assetUid ?? 'none'} storageKey={JSON.stringify([username, 'devices', activeRouter?.assetUid])} router={activeRouter} assets={assets} sections={sections}
         metrics={metricByUid} interfaces={interfaces.data ?? []} activeAlerts={activeAlerts}
         loading={inventory.loading && !inventory.data} onOpenAsset={onOpenAsset} />
   </>;
 }
 
-function TopologyWorkspace({ router, assets, sections, metrics, interfaces, activeAlerts, loading, onOpenAsset }: {
+function TopologyWorkspace({ storageKey, router, assets, sections, metrics, interfaces, activeAlerts, loading, onOpenAsset }: {
+  storageKey: string;
   router?: Asset; assets: Asset[]; sections: TopologySections; metrics: Map<string, AssetMetricSummary>;
   interfaces: InterfaceTraffic[]; activeAlerts: Map<number, { count: number; critical: boolean }>;
   loading: boolean; onOpenAsset: (uid: string) => void;
@@ -161,10 +166,10 @@ function TopologyWorkspace({ router, assets, sections, metrics, interfaces, acti
     });
   }
 
-  function renderNode(node: TopologyNode, detail?: string) {
+  function renderNode(node: TopologyNode, detail?: string, point?: Point) {
     const assetAlert = node.asset ? activeAlerts.get(node.asset.id) : undefined;
     const metric = node.asset ? metrics.get(node.asset.assetUid) : undefined;
-    return <NodeButton node={node} detail={detail} active={selected?.id === node.id} alert={assetAlert}
+    return <NodeButton node={node} detail={detail} point={point} active={selected?.id === node.id} alert={assetAlert}
       metric={metric} onSelect={button => {
         setSelectedId(node.id);
         setHasSelectedNode(true);
@@ -204,32 +209,14 @@ function TopologyWorkspace({ router, assets, sections, metrics, interfaces, acti
             {filters.map(([value, label]) => <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</button>)}
           </div>
         </div>
-        {model.router ? <div className="topology-canvas">
-          <div className="topology-spine">
-            {model.wan && <div className="topology-spine-item">{renderNode(model.wan, model.wan.route?.interface)}</div>}
-            <div className="topology-spine-item">{renderNode(model.router)}</div>
-          </div>
-          {visibleBranches.length > 0 && <div className="topology-branches">
-            {visibleBranches.map(({ node, children }) => {
-              const allVisible = Boolean(term) || expanded.has(node.id);
-              const limit = node.kind === 'wifi' ? 8 : 5;
-              const shown = allVisible ? children : children.slice(0, limit);
-              return <div className={`topology-branch is-${node.kind}`} key={node.id}>
-                {renderNode(node, count(children.length, node.kind === 'tunnel' ? '경로' : '대'))}
-                {shown.length > 0 ? <ul className="topology-leaves" aria-label={`${node.label} 하위 노드`}>
-                  {shown.map(child => <li key={child.id}>{renderNode(child, child.station?.rssiDbm != null ? `${child.station.rssiDbm} dBm` : undefined)}</li>)}
-                </ul> : <p className="topology-branch-empty">{node.kind === 'wifi' ? '관측된 접속 단말 0대' : 'DHCP 임대 단말 0대'}</p>}
-                {!term && children.length > limit && <button type="button" className="topology-branch-toggle" aria-expanded={allVisible} onClick={() => toggleExpanded(node.id)}>
-                  <ChevronDown size={15} aria-hidden="true" />{allVisible ? '접기' : `+${children.length - limit}대 더 보기`}
-                </button>}
-              </div>;
-            })}
-          </div>}
+        {model.router ? <>
+          <DeviceTopologyGraph router={model.router} wan={model.wan} branches={visibleBranches} expanded={expanded} searching={Boolean(term)} frameKey={JSON.stringify([term, filter])}
+            selectedId={selected?.id} storageKey={storageKey} renderNode={renderNode} onToggle={toggleExpanded} />
           {visibleBranches.length === 0 && !otherSearchMatches && <p className="topology-map-empty">
             {term ? '검색과 일치하는 항목이 없습니다.' : filter !== 'all' ? '이 유형의 연결이 없습니다.'
               : loading ? '공유기 수집 정보를 불러오는 중입니다.' : '이 공유기의 연결 정보가 아직 수집되지 않았습니다.'}
           </p>}
-        </div> : <div className="topology-map-empty topology-no-router">
+        </> : <div className="topology-map-empty topology-no-router">
           <Network size={24} aria-hidden="true" />{loading ? '수집 정보를 불러오는 중입니다.' : '등록된 공유기가 없습니다.'}
         </div>}
         <div className="topology-legend" aria-label="연결선 범례">
@@ -258,14 +245,15 @@ function SummaryItem({ label, value, detail }: { label: string; value: string; d
   return <div className="topology-summary-item"><dt>{label}</dt><dd>{value}</dd>{detail && <dd>{detail}</dd>}</div>;
 }
 
-function NodeButton({ node, active, detail, alert, metric, onSelect }: {
-  node: TopologyNode; active: boolean; detail?: string; alert?: { count: number; critical: boolean };
+function NodeButton({ node, active, detail, point, alert, metric, onSelect }: {
+  node: TopologyNode; active: boolean; detail?: string; point?: Point; alert?: { count: number; critical: boolean };
   metric?: AssetMetricSummary; onSelect: (button: HTMLButtonElement) => void;
 }) {
   const Icon = node.asset?.assetType === 'LINUX_SERVER' ? Server : icons[node.kind];
   const state = alert?.critical || metric?.health === 'critical' ? 'critical'
     : alert?.count || metric?.health === 'warning' ? 'warning' : '';
   return <button type="button" className={`topology-node is-${node.kind}`} aria-pressed={active} onClick={event => onSelect(event.currentTarget)}
+    data-topology-node={point ? node.id : undefined} data-topology-selected={point && active} style={point ? { left: point.x, top: point.y } : undefined}
     title={[node.label, node.subtitle, detail].filter(Boolean).join(' · ')}>
     <span className="topology-node-icon"><Icon size={17} strokeWidth={1.8} aria-hidden="true" /></span>
     <span className="topology-node-copy"><strong>{node.label}</strong>{node.subtitle && <small>{node.subtitle}</small>}</span>
@@ -309,6 +297,7 @@ function NodeInspector({ node, sections, wan, metric, alerts, onOpenAsset, inspe
     {(node.address || node.mac || observedAt || node.route || node.asset) && <dl className="topology-properties">
       {node.address && <Property label={node.kind === 'wan' ? '게이트웨이' : 'IP 주소'}>{node.address}</Property>}
       {node.mac && <Property label="MAC 주소">{node.mac.toUpperCase()}</Property>}
+      {node.station?.addressSource === 'arp' && node.address === node.station.address && <Property label="주소 확인 근거">수집 호스트 ARP</Property>}
       {node.route?.interface && <Property label="인터페이스">{node.route.interface}</Property>}
       {node.route?.destination && <Property label="목적지">{node.route.destination}</Property>}
       {node.route?.table && <Property label="라우팅 테이블">{node.route.table}</Property>}

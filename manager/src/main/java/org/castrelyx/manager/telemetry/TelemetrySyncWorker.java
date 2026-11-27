@@ -10,14 +10,18 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import org.castrelyx.manager.alert.AlertEvaluationInput;
 import org.castrelyx.manager.alert.AlertEvaluator;
 import org.castrelyx.manager.alert.AlertSignal;
 import org.castrelyx.manager.asset.Asset;
+import org.castrelyx.manager.asset.AgentAssetHistory;
 import org.castrelyx.manager.asset.AssetService;
 import org.castrelyx.manager.asset.AssetType;
 import org.castrelyx.manager.asset.SourceType;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -26,6 +30,7 @@ public class TelemetrySyncWorker {
   private static final String CURSOR_NAME = "clickhouse.raw.castrelyx_agent_events";
   private static final int BATCH_SIZE = 1000;
   private static final int MAX_BATCHES = 100;
+  private static final int MAX_INTERFACE_ADDRESSES = 64;
   private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 
   private final ClickHouseClient clickHouseClient;
@@ -34,6 +39,7 @@ public class TelemetrySyncWorker {
   private final JdbcTemplate jdbcTemplate;
   private final AlertEvaluator alertEvaluator;
   private org.castrelyx.manager.integration.LogparserClient logparserClient;
+  @Value("${manager.hunt.priority-enabled:true}") private boolean trackHuntAttribution = true;
 
   @Autowired
   public void setLogparserClient(org.castrelyx.manager.integration.LogparserClient client) {
@@ -67,22 +73,50 @@ public class TelemetrySyncWorker {
   }
 
   public Map<String, Object> syncObservedAgents() {
-    int count = 0;
+    var bySource = new LinkedHashMap<String, AgentObservation>();
     for (ClickHouseClient.ObservedAgentSource source : clickHouseClient.fetchObservedAgentSources()) {
+      if (source.sourceId() == null || source.sourceId().isBlank() || source.lastSeenAt() == null) continue;
       ObservedIdentity identity = observedIdentity(source);
-      Asset asset = assetService.upsertObservedAsset(
-          identity.assetUid(),
-          identity.name(),
-          identity.assetType(),
-          identity.managementIp());
-      bindSourceIfMissing(asset.id(), SourceType.AGENT, source.sourceId(), "transformed-agent", 90);
-      count++;
+      var observation = new AgentObservation(source.lastSeenAt(), identity, source.conflicted(), source.addressConflicted());
+      bySource.merge(source.sourceId(), observation, AgentObservation::latest);
+    }
+    int count = 0;
+    for (var entry : bySource.entrySet()) {
+      var observation = entry.getValue();
+      var identity = observation.identity();
+      if (assetService.observeAgentBinding(entry.getKey(), observation.at(), identity.assetUid(),
+          identity.name(), identity.assetType(), identity.managementIp(), observation.conflicted(),
+          observation.addressConflicted())) count++;
+    }
+    if (trackHuntAttribution) {
+      for (var adapter : clickHouseClient.fetchObservedAgentInterfaces()) {
+        Set<String> addresses = adapter.conflicted() ? Set.of() : interfaceAddresses(adapter.snapshot());
+        if (addresses != null && adapter.sourceId() != null && !adapter.sourceId().isBlank()
+            && adapter.assetUid() != null && !adapter.assetUid().isBlank() && adapter.observedAt() != null
+            && adapter.adapter() != null && !adapter.adapter().isBlank() && adapter.adapter().length() <= 255) {
+          assetService.observeAgentInterface(adapter.sourceId(), adapter.assetUid(), adapter.adapter(),
+              adapter.observedAt(), addresses, adapter.conflicted());
+        }
+      }
     }
     refreshAssetBindings();
     return Map.of("synced", true, "agents", count);
   }
 
   @org.springframework.scheduling.annotation.Scheduled(fixedDelayString = "${manager.telemetry.asset-binding-refresh-ms:60000}", initialDelay = 10000)
+  public void refreshObservedAssets() {
+    if (trackHuntAttribution) {
+      try {
+        syncObservedAgents();
+        assetService.pruneAgentHistory();
+        return;
+      } catch (RuntimeException e) {
+        org.slf4j.LoggerFactory.getLogger(getClass()).warn("Unable to refresh Agent ownership history");
+      }
+    }
+    refreshAssetBindings();
+  }
+
   public void refreshAssetBindings() {
     if (logparserClient != null) {
       try { logparserClient.syncAssetBindings(assetService.telemetryAliases()); }
@@ -200,17 +234,7 @@ public class TelemetrySyncWorker {
   }
 
   private void bindSourceIfMissing(long assetId, SourceType sourceType, String sourceId, String sourceKey, int confidence) {
-    List<Long> existing = jdbcTemplate.query("""
-        select id
-        from asset_source_bindings
-        where source_type = ? and source_id = ? and ((source_key = ?) or (source_key is null and ? is null))
-        """, (rs, rowNum) -> rs.getLong("id"), sourceType.name(), sourceId, sourceKey, sourceKey);
-    if (existing.isEmpty()) {
-      assetService.bindSource(assetId, sourceType, sourceId, sourceKey, confidence);
-    } else {
-      jdbcTemplate.update("update asset_source_bindings set asset_id = ?, confidence = ?, last_seen_at = ? where id = ?",
-          assetId, confidence, Timestamp.from(Instant.now()), existing.getFirst());
-    }
+    assetService.refreshSourceBinding(assetId, sourceType, sourceId, sourceKey, confidence);
   }
 
   private String cursorValue() {
@@ -260,7 +284,38 @@ public class TelemetrySyncWorker {
         managementIp = null;
       }
     }
-    return new ObservedIdentity(assetUid, name, assetType, managementIp);
+    return new ObservedIdentity(nonBlank(source.assetUid(), assetUid), name, assetType,
+        AgentAssetHistory.canonicalAddress(managementIp));
+  }
+
+  private static Set<String> interfaceAddresses(String snapshot) {
+    if (snapshot == null || snapshot.isBlank()) return null;
+    try {
+      JsonNode body = OBJECT_MAPPER.readTree(snapshot);
+      if (body == null || !body.isObject()) return null;
+      String status = text(body, "oper_status");
+      if ("down".equals(status)) return Set.of();
+      JsonNode addresses = body.path("addresses");
+      if (!"up".equals(status) || !addresses.isArray() || addresses.isEmpty()
+          || addresses.size() > MAX_INTERFACE_ADDRESSES) return null;
+      var accepted = new TreeSet<String>();
+      for (JsonNode address : addresses) {
+        if (!address.isTextual()) return null;
+        String value = address.asText();
+        int slash = value.indexOf('/');
+        if (slash >= 0) {
+          String prefix = value.substring(slash + 1);
+          value = value.substring(0, slash);
+          if (!prefix.matches("[0-9]{1,3}")
+              || Integer.parseInt(prefix) > (value.contains(":") ? 128 : 32)) return null;
+        }
+        String ip = AgentAssetHistory.canonicalAddress(value);
+        if (ip != null) accepted.add(ip);
+      }
+      return accepted.isEmpty() ? null : accepted;
+    } catch (JsonProcessingException e) {
+      return null;
+    }
   }
 
   private static AssetType assetTypeFromIdentity(JsonNode payload) {
@@ -342,5 +397,18 @@ public class TelemetrySyncWorker {
   }
 
   private record ObservedIdentity(String assetUid, String name, AssetType assetType, String managementIp) {
+  }
+
+  private record AgentObservation(Instant at, ObservedIdentity identity, boolean conflicted,
+                                  boolean addressConflicted) {
+    private AgentObservation latest(AgentObservation other) {
+      int order = at.compareTo(other.at);
+      if (order > 0) return this;
+      if (order < 0) return other;
+      return new AgentObservation(at, identity,
+          conflicted || other.conflicted || !identity.assetUid().equals(other.identity.assetUid()),
+          addressConflicted || other.addressConflicted
+              || !java.util.Objects.equals(identity.managementIp(), other.identity.managementIp()));
+    }
   }
 }

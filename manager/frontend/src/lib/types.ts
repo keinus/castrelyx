@@ -28,6 +28,7 @@ export type Asset = {
 
 export type AlertRow = {
   id: number;
+  stateKey?: string | null;
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
   status: 'ACTIVE' | 'ACKNOWLEDGED' | 'RESOLVED' | 'MERGED';
   title: string;
@@ -105,7 +106,7 @@ export type AssetStatusReason = {
     operator: 'gte' | 'gt';
     unit: '%' | 'C' | 'seconds' | 'count';
   };
-  observations?: Array<{ name?: string; observedAt?: string }>;
+  observations?: Array<{ name?: string; observedAt?: string; status?: string; displayName?: string }>;
 };
 
 export type AssetMetricSummary = {

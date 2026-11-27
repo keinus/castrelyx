@@ -9,6 +9,8 @@ public final class HuntFields {
   public record Field(String name, String label, String type, String expression) {}
 
   private static final Map<String, Field> FIELDS = new LinkedHashMap<>();
+  private static final Map<String, List<String>> SCALAR_KEYS = new HashMap<>();
+  static final List<String> JSON_SCOPES = List.of("", "data", "fields", "raw.data", "payload");
 
   static {
     direct("asset_uid", "관측 자산", "string");
@@ -97,8 +99,9 @@ public final class HuntFields {
   }
 
   private static void field(String name, String label, String type, String... paths) {
+    SCALAR_KEYS.put(name, List.of(paths));
     List<String> candidates = new ArrayList<>();
-    for (String prefix : List.of("", "data", "fields", "raw.data", "payload"))
+    for (String prefix : JSON_SCOPES)
       for (String path : paths) {
         // Bracket paths preserve Zeek's literal dotted field names.
         String jsonPath = "$" + (prefix.isEmpty() ? "" : "." + prefix) + ".\"" + path + "\"";
@@ -113,7 +116,7 @@ public final class HuntFields {
 
   private static void jsonArrayText(String name, String label, String path) {
     var candidates = new ArrayList<String>();
-    for (String prefix : List.of("", "data", "fields", "raw.data", "payload")) {
+    for (String prefix : JSON_SCOPES) {
       var keys = new ArrayList<String>();
       if (!prefix.isEmpty()) keys.addAll(List.of(prefix.split("\\.")));
       keys.add(path);
@@ -140,6 +143,10 @@ public final class HuntFields {
     Field field = FIELDS.get(name);
     if (field == null) throw new IllegalArgumentException("지원하지 않는 필드: " + name);
     return field;
+  }
+
+  static List<String> scalarKeys(String name) {
+    return SCALAR_KEYS.get(name);
   }
 
   public static List<Field> all() {

@@ -1,0 +1,66 @@
+.priority-cases {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  padding: clamp(14px, 2.5vw, 24px);
+  color: var(--cc-ink, #17263c);
+  overflow-wrap: anywhere;
+}
+.priority-header, .priority-case-head, .priority-status, .priority-labels {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.priority-header, .priority-case-head { justify-content: space-between; }
+.priority-header h3, .priority-case h4, .priority-evidence h5 { margin: 0; font-weight: 650; }
+.priority-header h3 { font-size: 17px; }
+.priority-header p { margin: 4px 0 0; color: #51657a; }
+.priority-status { padding: 10px 12px; border-radius: 6px; background: #f1f5f8; color: #465c70; font-size: 12px; }
+.priority-status strong { color: #243d50; }
+.priority-message, .priority-empty, .priority-error { margin: 0; line-height: 1.6; }
+.priority-error { color: #963a32; }
+.priority-case { display: grid; gap: 12px; min-width: 0; padding: 15px; border: 1px solid #d9e3eb; border-radius: 7px; background: #fff; }
+.priority-labels { color: #506579; font-size: 12px; }
+.priority-labels strong { padding: 2px 7px; border-radius: 3px; }
+.priority-p1 { background: #fce9e8; color: #9c332d; }
+.priority-p2 { background: #fff1d6; color: #80521b; }
+.priority-case h4 { margin-top: 6px; font-size: 16px; }
+.priority-summary { margin: 0; }
+.priority-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr)); gap: 8px 16px; margin: 0; }
+.priority-facts dt, .priority-facts small, .priority-evidence li > div { color: #586c7f; font-size: 12px; }
+.priority-facts dd { margin: 2px 0 0; }
+.priority-facts small { display: block; }
+.priority-assessment { display: grid; gap: 6px; margin: 0; }
+.priority-assessment > div { display: grid; grid-template-columns: 64px 1fr; gap: 8px; }
+.priority-assessment dt { font-size: 12px; font-weight: 600; color: #51657a; }
+.priority-assessment dd { margin: 0; }
+.priority-evidence { padding-top: 10px; border-top: 1px solid #e2e9f0; }
+.priority-evidence summary { cursor: pointer; width: fit-content; color: #116f7a; font-weight: 600; }
+.priority-evidence summary:focus-visible { outline: 2px solid #087f8c; outline-offset: 3px; }
+.priority-evidence h5 { margin-top: 12px; font-size: 13px; }
+.priority-evidence ul, .priority-evidence ol { display: grid; gap: 5px; margin: 6px 0; padding-left: 20px; }
+.priority-evidence ul { list-style: disc; }
+.priority-evidence ol { list-style: decimal; }
+.priority-evidence p { margin: 3px 0; }
+.priority-page, .priority-page nav { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.priority-page { justify-content: space-between; }
+.priority-page span, .priority-case-id { color: #586c7f; font-size: 12px; }
+.priority-subject { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px 16px; }
+.priority-subject span, .priority-change, .priority-event small, .priority-evidence li small, .priority-coverage small {
+  color: #52687b;
+  font-size: 12px;
+}
+.priority-change, .priority-coverage p { margin: 0; }
+.priority-attribution { display: block; color: #23675e; font-size: 12px; }
+.priority-unverified { display: block; }
+.priority-candidates, .priority-coverage ul { display: grid; gap: 5px; margin: 4px 0; padding: 0; list-style: none; }
+.command-shell .command-view button.priority-asset-link { padding: 0 4px; min-height: 26px; color: #116f7a; }
+.command-shell .command-view button.priority-related-link { max-width: 100%; height: auto; white-space: normal; text-align: start; overflow-wrap: anywhere; }
+.priority-coverage summary { width: fit-content; cursor: pointer; color: #315e6c; }
+.priority-coverage ul { margin-top: 8px; gap: 10px; }
+.priority-coverage summary:focus-visible, .priority-case h4:focus-visible { outline: 2px solid #087f8c; outline-offset: 3px; }
+.priority-event { margin: 4px 0; }
+.priority-event p { color: #243d50; font-size: 13px; }
+.priority-relation { display: inline-block; margin-right: 6px; padding: 1px 5px; background: #eff2f5; border-radius: 3px; color: #43596e; }
+.priority-relation.DIRECT { color: #176355; background: #e7f4ef; }

@@ -102,14 +102,15 @@ export const api = {
   logout: () => request('/api/auth/logout', { method: 'POST' }),
   overview: () => request<DashboardSummary>('/api/dashboards/overview'),
   topology: () => request<NetworkTopology>('/api/topology'),
+  logicalInventory: () => request<NetworkTopology>('/api/topology/structure'),
   logicalTopology: (source: LogicalSource) => request<LogicalTopology>(`/api/topology/logical${source === 'zeek' ? '' : `?source=${source}`}`),
   agentDashboard: () => request<AgentDashboard>('/api/dashboards/agent'),
-  agentLogs: (range = '1h', severity = 'ALL', limit = 300, assetUid?: string, family = 'ALL', query = '') => {
+  agentLogs: (range = '1h', severity = 'ALL', limit = 300, assetUid?: string, family = 'ALL', query = '', signal?: AbortSignal) => {
     const params = new URLSearchParams({ range, severity, family, query, limit: String(limit) });
     if (assetUid && assetUid !== 'ALL') {
       params.set('assetUid', assetUid);
     }
-    return request<AgentLogEvent[]>(`/api/agent/logs?${params.toString()}`);
+    return request<AgentLogEvent[]>(`/api/agent/logs?${params.toString()}`, { signal });
   },
   securityHunt: (filters: { range: string; assetUid: string; family: string; severity: string; query: string; category: string; offset: number }) => {
     const params = new URLSearchParams({ ...filters, offset: String(filters.offset), limit: '50' });
@@ -186,7 +187,7 @@ export const api = {
     }),
   downloadAssetFileCommand: (assetUid: string, commandId: string) =>
     requestBlob(`/api/assets/${encodeURIComponent(assetUid)}/files/commands/${encodeURIComponent(commandId)}/download`),
-  alerts: () => request<AlertRow[]>('/api/alerts'),
+  alerts: (signal?: AbortSignal) => request<AlertRow[]>('/api/alerts', { signal }),
   acknowledgeAlert: (id: number) => request<AlertRow>(`/api/alerts/${id}/acknowledge`, { method: 'POST' }),
   resolveAlert: (id: number) => request<AlertRow>(`/api/alerts/${id}/resolve`, { method: 'POST' }),
   castrelSign: () => request<IntegrationConfig>('/api/integrations/castrelsign'),

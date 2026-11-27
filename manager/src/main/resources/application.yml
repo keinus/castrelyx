@@ -1,4 +1,7 @@
 manager:
+  incidents:
+    webhook-url: ${CASTRELYX_INCIDENT_WEBHOOK_URL:}
+    webhook-token: ${CASTRELYX_INCIDENT_WEBHOOK_TOKEN:}
   castrelsign:
     ca-cert-path: ${MANAGER_CASTRELSIGN_CA_CERT_PATH:}
   crypto-key: ${MANAGER_CRYPTO_KEY:}

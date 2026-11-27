@@ -23,6 +23,7 @@ public class DefaultAlertRuleSeeder {
         new SeedRule("CPU threshold exceeded", "cpu_threshold", Severity.CRITICAL),
         new SeedRule("Memory threshold exceeded", "memory_threshold", Severity.CRITICAL),
         new SeedRule("Disk threshold exceeded", "disk_threshold", Severity.CRITICAL),
+        new SeedRule("서비스 실패", ServiceFailureAlerts.RULE_TYPE, Severity.WARNING),
         new SeedRule("Interface down", "interface_down", Severity.CRITICAL),
         new SeedRule("Interface error/discard spike", "interface_error_spike", Severity.WARNING),
         new SeedRule("SNMP poll failure", "snmp_poll_failure", Severity.WARNING),

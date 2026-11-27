@@ -43,6 +43,8 @@ import { routerControl } from '../lib/routerControl';
 import { ViewFrame } from '../components/ViewFrame';
 import { api } from '../lib/api';
 import type { AgentLogEvent, AssetLogEvent, AssetLogPage, AgentProcessState, AgentSocketState, Asset, AssetMetricDetail, AssetMetricSummary, AssetMetricsOverview, MetricPoint, Role } from '../lib/types';
+import type { HuntResource } from '../lib/huntApi';
+import { PriorityCases } from './PriorityCases';
 import { canMutate, formatBps } from '../lib/uiModel';
 import { cn } from '../lib/utils';
 
@@ -64,6 +66,7 @@ type AssetsViewProps = {
   role: Role;
   assets: Asset[];
   initialAssetUid?: string;
+  onOpenInvestigation?: (resource: HuntResource) => void;
   onCreate: (payload: AssetCreatePayload) => Promise<Asset | void>;
   onUpdate: (id: number, payload: AssetUpdatePayload) => Promise<Asset | void>;
   onDelete: (id: number) => Promise<void>;
@@ -126,7 +129,7 @@ const emptyOverview: AssetMetricsOverview = {
   assets: []
 };
 
-export function AssetsView({ role, assets, initialAssetUid = '', onCreate, onUpdate, onDelete }: AssetsViewProps) {
+export function AssetsView({ role, assets, initialAssetUid = '', onOpenInvestigation, onCreate, onUpdate, onDelete }: AssetsViewProps) {
   const [creating, setCreating] = useState(false);
   const [createName, setCreateName] = useState('');
   const [createAssetType, setCreateAssetType] = useState('LINUX_SERVER');
@@ -445,6 +448,8 @@ export function AssetsView({ role, assets, initialAssetUid = '', onCreate, onUpd
         {selectedAsset ? (
           <AssetDetailPanel
             role={role}
+            assets={assets}
+            onOpenInvestigation={onOpenInvestigation}
             asset={selectedAsset}
             detail={detail?.asset.assetUid === selectedAsset?.assetUid ? detail : null}
             range={range}
@@ -685,6 +690,8 @@ function AssetDetailSnapshotTile({
 
 function AssetDetailPanel({
   role,
+  assets,
+  onOpenInvestigation,
   asset,
   detail,
   range,
@@ -705,6 +712,8 @@ function AssetDetailPanel({
 }: {
   role: Role;
   asset?: AssetMetricSummary;
+  assets: Asset[];
+  onOpenInvestigation?: AssetsViewProps['onOpenInvestigation'];
   detail: AssetMetricDetail | null;
   range: RangeOption;
   loading: boolean;
@@ -902,12 +911,17 @@ function AssetDetailPanel({
             <TabsTrigger value="storage">스토리지</TabsTrigger>
             <TabsTrigger value="network">네트워크</TabsTrigger>
             <TabsTrigger value="signals">신호</TabsTrigger>
+            <TabsTrigger value="priority">우선 조사</TabsTrigger>
             <TabsTrigger value="logs">로그</TabsTrigger>
             {asset.assetType === 'ROUTER' && asset.sources.syslog ? <TabsTrigger value="asuswrt">장비 상태</TabsTrigger> : null}
             {asset.assetType === 'ROUTER' || routerAssetUid === asset.assetUid ? <TabsTrigger value="router">Router 제어</TabsTrigger> : null}
             <TabsTrigger value="files">파일</TabsTrigger>
             <TabsTrigger value="processes">프로세스</TabsTrigger>
           </TabsList>
+
+          <TabsContent value="priority">
+            <PriorityCases assetUid={asset.assetUid} assets={assets} role={role} onOpenInvestigation={onOpenInvestigation} />
+          </TabsContent>
 
           <TabsContent value="performance">
             <div className="asset-chart-grid">

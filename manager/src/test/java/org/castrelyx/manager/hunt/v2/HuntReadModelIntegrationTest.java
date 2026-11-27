@@ -44,6 +44,93 @@ class HuntReadModelIntegrationTest {
   }
 
   @Test
+  void collectionCoverageCountsWideLegacyEventsAcrossTheFullDayWithinTheReadLimit() throws Exception {
+    // Wide events compress on disk. The old coverage query sorted their JSON before counting.
+    execute("""
+        INSERT INTO %s.manager_events (observed_at,asset_uid,source_type,source_id,event_type,event_json)
+        SELECT now64(3) - toIntervalSecond(1 + number %% 85000), 'agent', 'AGENT', 'wide', 'process.start',
+          concat('{"dedup_key":"',toString(number),'","src_ip":"192.0.2.1","Image":"worker","padding":"',
+            repeat('p', 6144),'"}') FROM numbers(180000) SETTINGS max_block_size=1024, max_threads=1
+        """.formatted(database));
+    assertThat(storage.coverage(Instant.now())).singleElement().satisfies(row -> assertThat(row)
+        .containsEntry("count", 180000).containsEntry("addressFields", 180000)
+        .containsEntry("accountFields", 0).containsEntry("processFields", 180000));
+  }
+
+  @Test
+  void collectionCoverageUsesTheLatestEligibleReplayAndPreservesFieldPresenceInBothSchemas()
+      throws Exception {
+    String table = HuntReadModel.table(database);
+    execute("""
+        INSERT INTO %s (observed_at,asset_uid,source_type,source_id,event_type,event_json) VALUES
+          (now() - INTERVAL 23 HOUR, 'one', 'AGENT', 'a', 'old.type', '{"event_uid":"same","src_ip":"192.0.2.1"}'),
+          (now() - INTERVAL 2 HOUR, 'one', 'AGENT', 'a', 'new.type', '{"event_uid":"same","fields":{"User":"analyst"}}'),
+          (now() - INTERVAL 2 HOUR, 'one', 'AGENT', 'a', 'new.type', '{"event_uid":"same","fields":{"User":"analyst"}}'),
+          (now() - INTERVAL 1 HOUR, 'one', 'AGENT', 'a', 'late.type', '{"event_uid":"same","stored_at":"2200-01-01T00:00:00Z"}'),
+          (now() - INTERVAL 23 HOUR, 'two', 'AGENT', 'a', 'new.type', '{"event_uid":"same","raw":{"data":{"id.orig_h":"192.0.2.2","exe":"worker"}}}'),
+          (now() - INTERVAL 3 HOUR, 'one', 'SECURITY_ROUTER', 'a', 'new.type', '{"event_id":"same","data":{"src_ip":"192.0.2.3"}}'),
+          (now() - INTERVAL 25 HOUR, 'one', 'AGENT', 'a', 'expired.type', '{}'),
+          (now() + INTERVAL 1 HOUR, 'one', 'AGENT', 'a', 'future.type', '{}')
+        """.formatted(table));
+    Instant asOf = Instant.now();
+    var legacy = storage.coverage(asOf);
+    assertThat(legacy).hasSize(2);
+    assertThat(legacy.getFirst()).containsEntry("source_type", "AGENT").containsEntry("source_id", "a")
+        .containsEntry("event_type", "new.type").containsEntry("count", 2)
+        .containsEntry("addressFields", 1).containsEntry("accountFields", 1).containsEntry("processFields", 1);
+    Instant oldest = Instant.parse((String) legacy.getFirst().get("oldest"));
+    Instant newest = Instant.parse((String) legacy.getFirst().get("newest"));
+    assertThat(Duration.between(oldest, newest)).isEqualTo(Duration.ofHours(21));
+    assertThat(legacy.getLast()).containsEntry("source_type", "SECURITY_ROUTER").containsEntry("count", 1)
+        .containsEntry("addressFields", 1).containsEntry("accountFields", 0).containsEntry("processFields", 0);
+    execute(HuntReadModel.install(database, storage.readModel(true)));
+    assertThat(storage.readModel(true).ready()).isTrue();
+    assertThat(storage.coverage(asOf)).isEqualTo(legacy);
+  }
+
+  @Test
+  void collectionCoverageLimitsGroupsOnlyAfterCountingAndReturnsAnEmptyDay() throws Exception {
+    assertThat(storage.coverage(now)).isEmpty();
+    execute("""
+        INSERT INTO %s.manager_events (observed_at,asset_uid,source_type,source_id,event_type,event_json)
+        SELECT now() - INTERVAL 2 HOUR, 'agent', 'AGENT', 'qa',
+          if(number < 205, concat('type-', toString(number)), 'busiest'),
+          concat('{"event_uid":"',toString(number),'"}') FROM numbers(220)
+        """.formatted(database));
+    var groups = storage.coverage(now);
+    assertThat(groups).hasSize(200);
+    assertThat(groups.getFirst()).containsEntry("event_type", "busiest").containsEntry("count", 15);
+    assertThat(groups.subList(1, groups.size())).allSatisfy(row -> assertThat(row).containsEntry("count", 1));
+  }
+
+  @Test
+  void collectionCoverageOnRawJsonMatchesMaterializedFieldsForScalarAndNestedValues() throws Exception {
+    var payloads = List.of(
+        "{}", "invalid", "{\"actor\":null,\"src_ip\":false,\"Image\":0}",
+        "{\"actor\":[],\"src_ip\":{},\"Image\":\"\"}",
+        "{\"actor\":\"[]\",\"src_ip\":\"{}\",\"Image\":\"  \"}",
+        "{\"actor\":\"\",\"actor\":\"shadowed\",\"src\":1.25}",
+        "{\"data\":{\"TargetUserName\":5,\"id.orig_h\":\"192.0.2.8\",\"process_name\":\"proc\"}}",
+        "{\"raw\":{\"data\":{\"src\":true,\"user\":false,\"exe\":null}}}",
+        "{\"fields\":{\"User\":\"account\",\"executable_path\":\"/bin/tool\"}}",
+        "{\"payload\":{\"src_ip\":\"192.0.2.8\",\"actor\":\"user\",\"Image\":\"tool\"}}",
+        "{\"data\":[{\"actor\":\"inside array\"}],\"raw.data\":{\"exe\":1}}");
+    var rows = new ArrayList<String>();
+    String observed = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS").withZone(ZoneOffset.UTC).format(now);
+    for (int i = 0; i < payloads.size(); i++) {
+      rows.add(json.writeValueAsString(Map.of("observed_at", observed, "asset_uid", "one",
+          "source_type", "AGENT", "source_id", "a", "event_type", "type-" + i, "event_json", payloads.get(i))));
+    }
+    execute("INSERT INTO " + HuntReadModel.table(database) + " FORMAT JSONEachRow\n" + String.join("\n", rows));
+    Instant asOf = now.plusSeconds(1);
+    var legacy = storage.coverage(asOf);
+    assertThat(legacy).hasSize(payloads.size());
+    execute(HuntReadModel.install(database, storage.readModel(true)));
+    assertThat(storage.readModel(true).ready()).isTrue();
+    assertThat(storage.coverage(asOf)).isEqualTo(legacy);
+  }
+
+  @Test
   void legacyPartialAndIncompatibleSchemasNeverEnablePhysicalReads() throws Exception {
     assertThat(storage.readModel(true).ready()).isFalse();
     var first = HuntReadModel.columns().getFirst();

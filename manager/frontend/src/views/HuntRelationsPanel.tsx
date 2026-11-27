@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "../components/ui/alert";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
-import { Field, FieldGroup, FieldLabel } from "../components/ui/field";
+import { FieldGroup } from "../components/ui/field";
 import { Input } from "../components/ui/input";
 import { NativeSelect } from "../components/ui/native-select";
 import type {
@@ -10,11 +10,18 @@ import type {
   HuntRelationNode,
   HuntRelationsV2,
 } from "../lib/huntApi";
+import { HuntField } from "./HuntHelp";
 
 const kinds: Record<string, string> = {
   PROCESS: "프로세스",
   CONNECTION: "관측 연결",
   ENDPOINT: "관측 끝점",
+};
+const kindHelp: Record<string, string> = {
+  ALL: "프로세스, 관측 연결, 관측 끝점을 모두 표시합니다.",
+  PROCESS: "실행 파일과 부모·자식 관계가 기록된 프로세스를 표시합니다.",
+  CONNECTION: "수집 로그에 기록된 네트워크 연결을 표시합니다.",
+  ENDPOINT: "관측된 연결의 출발지와 목적지를 주소와 포트로 표시합니다.",
 };
 const edgeNames: Record<string, string> = {
   PARENT_OF: "부모 → 자식",
@@ -261,10 +268,7 @@ export function HuntRelationsPanel({
           )}
           {pendingEvent && <p role="status">근거를 불러오고 있습니다.</p>}
           <FieldGroup className="hw-relation-controls">
-            <Field>
-              <FieldLabel htmlFor={`${arrow}-search`}>
-                관계 노드 검색
-              </FieldLabel>
+            <HuntField label="관계 노드 검색" help="현재 분석 결과에서 실행 파일, 주소, 프로세스 식별자 또는 수집원으로 관계를 찾습니다.">
               <Input
                 id={`${arrow}-search`}
                 value={search}
@@ -274,9 +278,8 @@ export function HuntRelationsPanel({
                 }}
                 placeholder="실행 파일·주소·GUID·수집원"
               />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor={`${arrow}-kind`}>관계 노드 유형</FieldLabel>
+            </HuntField>
+            <HuntField label="관계 노드 유형" help={kindHelp[mode]}>
               <NativeSelect
                 id={`${arrow}-kind`}
                 value={mode}
@@ -290,7 +293,7 @@ export function HuntRelationsPanel({
                 <option value="CONNECTION">관측 연결</option>
                 <option value="ENDPOINT">관측 끝점</option>
               </NativeSelect>
-            </Field>
+            </HuntField>
           </FieldGroup>
           {graph.nodes.length === 0 ? (
             <p className="hw-help">

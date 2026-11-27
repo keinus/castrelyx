@@ -19,6 +19,7 @@ import org.springframework.stereotype.Component;
 /** Dedicated bounded read client; query IDs make cancellation reach ClickHouse. */
 @Component
 public class HuntStorage {
+  private static final String SMALL_BLOCKS = "&max_threads=1&max_block_size=1024";
   private final ManagerProperties.ClickHouse config;
   private final ObjectMapper json;
   private volatile HuntReadModel.Schema schema;
@@ -69,13 +70,29 @@ public class HuntStorage {
   }
 
   public List<Map<String, Object>> read(HuntSql.Statement statement, String queryId) {
+    return read(statement, queryId, "&max_threads=2");
+  }
+
+  List<Map<String, Object>> readSmallBlocks(HuntSql.Statement statement, String queryId) {
+    return read(statement, queryId, SMALL_BLOCKS);
+  }
+
+  public List<Map<String, Object>> coverage(Instant asOf) {
+    var compiler = new HuntSql(database(), Map.of(), materialized());
+    // Spill identity groups before the 1 GiB ceiling, leaving room to read wide JSON and merge groups.
+    return read(compiler.coverage(asOf), "hunt-" + UUID.randomUUID() + "-coverage",
+        SMALL_BLOCKS + "&max_bytes_before_external_group_by=134217728");
+  }
+
+  private List<Map<String, Object>> read(HuntSql.Statement statement, String queryId, String executionSettings) {
     if (!queryId.matches("hunt-[a-f0-9-]{36}-[a-z]+"))
       throw new IllegalArgumentException("Invalid query identifier");
     StringBuilder query =
         new StringBuilder("query_id=")
             .append(queryId)
             .append(
-                "&max_execution_time=60&timeout_overflow_mode=throw&max_memory_usage=1073741824&max_result_rows=100001&result_overflow_mode=throw&wait_end_of_query=1&readonly=1&max_threads=2&output_format_json_quote_64bit_integers=0");
+                "&max_execution_time=60&timeout_overflow_mode=throw&max_memory_usage=1073741824&max_result_rows=100001&result_overflow_mode=throw&wait_end_of_query=1&readonly=1&output_format_json_quote_64bit_integers=0")
+            .append(executionSettings);
     statement
         .parameters()
         .forEach(

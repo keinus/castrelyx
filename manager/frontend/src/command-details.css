@@ -144,6 +144,8 @@
 .command-shell .command-view .cc-account { display: flex; align-items: center; gap: 15px; padding: 18px 20px; }
 .command-shell .command-view .cc-account > span:last-child { margin-left: auto; }
 .command-shell .command-view .cc-alert-table { min-width: 780px; }
+.command-shell .command-view .cc-alert-filters { flex-wrap: wrap; align-items: center; }
+.command-shell .command-view .cc-alert-filters select { width: auto; }
 .command-shell .command-view .cc-alert-table .cc-cell-stack { max-width: 540px; white-space: normal; }
 .command-shell .command-view .cc-alert-table .cc-action-row { justify-content: flex-start; flex-wrap: nowrap; }
 .command-shell .command-view .cc-rule-table { min-width: 630px; }
@@ -160,6 +162,12 @@
   .command-shell .command-view .workbench-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
+  .command-shell .command-view .cc-feed-history { width: 100%; min-width: 0; }
+  .command-shell .command-view .cc-feed-history thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .command-shell .command-view .cc-feed-history tbody { display: block; }
+  .command-shell .command-view .cc-feed-history tbody tr { display: grid; grid-template-columns: max-content 1fr; gap: 8px; padding: 14px 16px; border-bottom: 1px solid var(--ar-border); }
+  .command-shell .command-view .cc-feed-history td { height: auto; padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
+  .command-shell .command-view .cc-feed-history td:nth-child(n+3), .command-shell .command-view .cc-feed-history .cc-empty { grid-column: 1 / -1; }
   .command-shell .command-view .asset-detail-snapshot-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .command-shell .command-view { min-height: calc(100dvh - 95px); gap: 16px; }
   .command-shell .command-view-header { align-items: flex-start; flex-direction: column; gap: 15px; }

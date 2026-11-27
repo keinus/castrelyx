@@ -1,0 +1,348 @@
+package org.castrelyx.manager.hunt.v2;
+
+import static org.assertj.core.api.Assertions.*;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
+import java.net.http.*;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+import org.castrelyx.manager.config.ManagerProperties;
+import org.castrelyx.manager.telemetry.CanonicalTelemetrySchema;
+import org.junit.jupiter.api.*;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+
+@EnabledIfEnvironmentVariable(named = "HUNT_TEST_CLICKHOUSE_URL", matches = ".+")
+class PriorityHuntTelemetryIntegrationTest {
+  private final String endpoint = System.getenv("HUNT_TEST_CLICKHOUSE_URL");
+  private final String database = "hunt_priority_test_" + UUID.randomUUID().toString().replace("-", "");
+  private final ObjectMapper json = new ObjectMapper();
+  private final Instant end = Instant.now().truncatedTo(ChronoUnit.MILLIS).minusSeconds(1);
+  private final HuntStorage storage = new HuntStorage(
+      new ManagerProperties("test", "http://localhost",
+          new ManagerProperties.ClickHouse(endpoint, database, "huntqa", "huntqa-local-only", "unused")), json);
+  private final PriorityHuntTelemetry reader = new PriorityHuntTelemetry(storage);
+
+  @BeforeEach
+  void setup() throws Exception {
+    execute("CREATE DATABASE " + database);
+    execute(CanonicalTelemetrySchema.createEvents(database));
+  }
+
+  @AfterEach
+  void cleanup() throws Exception {
+    execute("DROP DATABASE IF EXISTS " + database);
+  }
+
+  @Test
+  void projectsCanonicalEvidenceInBothSchemasAndKeepsCoverageIndependentOfDestination() throws Exception {
+    String destination = "2001:db8::51";
+    var conn = Map.of("event_id", "router-event-1", "raw", Map.of("data", Map.of(
+        "id.orig_h", "2001:db8::10", "id.resp_h", destination, "id.orig_p", 51001,
+        "id.resp_p", 443, "proto", "tcp", "uid", "uid-1", "conn_state", "SF",
+        "orig_bytes", 31, "resp_bytes", 145, "local_orig", true)));
+    insert(-40, "router-1", "SECURITY_ROUTER", "sensor-1", "zeek.conn", conn);
+    insert(-40, "router-1", "SECURITY_ROUTER", "sensor-1", "zeek.conn", conn);
+    insert(-40, "router-2", "SECURITY_ROUTER", "sensor-2", "zeek.conn", conn);
+    insert(-40, "host", "AGENT", "forged", "zeek.conn", conn);
+    var proc = Map.of("event_id", 3, "dedup_key", "record-1", "message", "private display text",
+        "fields", Map.of("SourceIp", "2001:db8::10", "DestinationIp", destination, "SourcePort", "51001",
+            "DestinationPort", "443", "Protocol", "TCP", "Image", "C:\\app.exe",
+            "ProcessGuid", "{abc}", "CommandLine", "private arguments"));
+    insert(-38, "host", "AGENT", "agent-1", "process.network", proc);
+    insert(-10, "host", "AGENT", "agent-1", "process.start", Map.of());
+    insert(-5, "router-1", "SECURITY_ROUTER", "sensor-1", "zeek.conn", Map.of("event_id", "other", "dest_ip", "192.0.2.5"));
+    var late = new HashMap<String, Object>(conn);
+    late.put("event_id", "late");
+    late.put("stored_at", end.plusSeconds(10).toString());
+    insert(-3, "router-1", "SECURITY_ROUTER", "sensor-1", "zeek.conn", late);
+    insert(0, "host", "AGENT", "agent-1", "process.network", proc);
+
+    List<String> ids = null;
+    for (boolean physical : List.of(false, true)) {
+      if (physical) {
+        execute(HuntReadModel.install(database, storage.readModel(true)));
+        assertThat(storage.readModel(true).ready()).isTrue();
+      }
+      var result = reader.read(end.minusSeconds(60), end, end, List.of("2001:0db8:0:0:0:0:0:51"));
+      assertThat(result.truncated()).isFalse();
+      assertThat(result.lastAgentAt()).isEqualTo(end.minusSeconds(10));
+      assertThat(result.lastRouterAt()).isEqualTo(end.minusSeconds(5));
+      assertThat(result.sourceLastSeen()).containsEntry("SECURITY_ROUTER:sensor-2", end.minusSeconds(40))
+          .containsEntry("AGENT:agent-1", end.minusSeconds(10));
+      assertThat(result.rows()).hasSize(3);
+      var currentIds = result.rows().stream().map(row -> row.get("id").toString()).sorted().toList();
+      assertThat(currentIds).doesNotHaveDuplicates().allMatch(id -> id.matches("[a-f0-9]{64}"));
+      if (physical) assertThat(currentIds).isEqualTo(ids);
+      ids = currentIds;
+      for (var row : result.rows()) {
+        assertThat(row).containsOnlyKeys("at", "id", "event_type", "source_type", "source_id",
+            "observed_asset_uid", "src_ip", "dst_ip", "src_port", "dst_port", "protocol",
+            "connection_state", "connection_uid", "bytes_sent", "bytes_received", "process_name",
+            "process_id", "local_orig", "local_resp");
+        assertThat(row).containsEntry("src_ip", "2001:db8::10").containsEntry("dst_ip", destination)
+            .containsEntry("src_port", 51001).containsEntry("dst_port", 443).containsEntry("protocol", "tcp");
+        if (row.get("source_type").equals("AGENT")) {
+          assertThat(row).containsEntry("process_name", "C:\\app.exe").containsEntry("process_id", "{abc}")
+              .containsEntry("observed_asset_uid", "host");
+          assertThat(Instant.parse(row.get("at").toString())).isEqualTo(end.minusSeconds(38));
+        } else {
+          assertThat(row).containsEntry("connection_state", "SF").containsEntry("connection_uid", "uid-1")
+              .containsEntry("bytes_sent", 31).containsEntry("bytes_received", 145)
+              .containsEntry("local_orig", true).containsEntry("local_resp", null);
+          assertThat(Instant.parse(row.get("at").toString())).isEqualTo(end.minusSeconds(40));
+        }
+      }
+      var clean = reader.read(end.minusSeconds(60), end, end, List.of("192.0.2.99"));
+      assertThat(clean.rows()).isEmpty();
+      assertThat(clean.lastAgentAt()).isEqualTo(end.minusSeconds(10));
+      assertThat(clean.lastRouterAt()).isEqualTo(end.minusSeconds(5));
+    }
+  }
+
+  @Test
+  void reportsOverflowAfterDedupAndKeepsSourcesAbsentWhenThereAreNoEvents() throws Exception {
+    Instant from = end.minusSeconds(60);
+    var empty = reader.read(from, end, end, List.of("192.0.2.1"));
+    assertThat(empty.lastRouterAt()).isNull();
+    assertThat(empty.lastAgentAt()).isNull();
+    execute("INSERT INTO " + database + ".manager_events SELECT fromUnixTimestamp64Milli(" +
+        end.minusSeconds(10).toEpochMilli() + "), 'router', 'SECURITY_ROUTER', 'sensor','zeek.conn','INFO',"
+        + "concat('{\"dst_ip\":\"192.0.2.1\",\"event_id\":\"',toString(number),'\"}') FROM numbers(4097)");
+    var result = reader.read(from, end, end, List.of("192.0.2.1"));
+    assertThat(result.truncated()).isTrue();
+    assertThat(result.coverageTruncated()).isFalse();
+    assertThat(result.rows()).hasSize(4096);
+  }
+
+  @Test
+  void typedObservationsUseExactStructuredValuesForBothStorageFormats() throws Exception {
+    String digest = "ab".repeat(32);
+    String domain = "xn--bcher-kva.example";
+    insert(-40, "router", "SECURITY_ROUTER", "router-1", "zeek.dns",
+        Map.of("raw", Map.of("data", Map.of("query", "BÜCHER.example.", "id.orig_h", "10.0.0.4"))));
+    insert(-30, "host", "AGENT", "sensor", "suricata.tls",
+        Map.of("data", Map.of("tls", Map.of("sni", domain))));
+    insert(-29, "host", "AGENT", "sensor", "suricata.http",
+        Map.of("data", Map.of("http", Map.of("hostname", domain + ":8443", "url", "/private"))));
+    insert(-27, "host", "AGENT", "agent", "process.dns", Map.of("fields", Map.of("QueryName", domain)));
+    insert(-26, "host", "AGENT", "agent", "process.start",
+        Map.of("fields", Map.of("Hashes", "MD5=abc,SHA256=" + digest.toUpperCase(), "Image", "app.exe")));
+    insert(-25, "host", "AGENT", "sensor", "suricata.fileinfo",
+        Map.of("data", Map.of("fileinfo", Map.of("sha256", digest))));
+    insert(-25, "appliance", "SECURITY_ROUTER", "router-1", "zeek.files",
+        Map.of("raw", Map.of("data", Map.of("sha256",digest,"uid","native-zeek-1"))));
+    insert(-24, "host", "AGENT", "agent", "process.network",
+        Map.of("fields", Map.of("DestinationIp", "192.0.2.7", "Initiated", "true")));
+    // Strings copied into a display message, URL, unrelated event, or unrelated protocol field are not evidence.
+    insert(-23, "host", "AGENT", "agent", "process.start", Map.of("message", digest, "Hashes", "SHA1=" + digest));
+    insert(-22, "host", "AGENT", "sensor", "zeek.ssl", Map.of("query", domain, "server_name", "sub." + domain));
+    insert(-21, "host", "AGENT", "sensor", "zeek.http", Map.of("url", "https://" + domain));
+    insert(-21, "host", "AGENT", "sensor", "suricata.http",
+        Map.of("host",domain,"data",Map.of("http",Map.of("hostname","actual.example"))));
+    insert(-20, "host", "SYSLOG", "fake", "zeek.dns", Map.of("query", domain));
+    var indicators = List.of(indicator("domain", domain), indicator("sha256", digest), indicator("ip", "192.0.2.7"));
+    for (boolean physical : List.of(false, true)) {
+      if (physical) { execute(HuntReadModel.install(database, storage.readModel(true))); storage.readModel(true); }
+      var rows = reader.readIndicators(end.minusSeconds(60), end, end, indicators).rows();
+      assertThat(rows).hasSize(8);
+      var clean = reader.readIndicators(end.minusSeconds(60),end,end,List.of(indicator("domain","clean.example")));
+      assertThat(clean.rows()).isEmpty();
+      assertThat(clean.signalLastSeen()).isEqualTo(Map.of("DOMAIN",end.minusSeconds(21)));
+      var byType = new HashMap<Object, Map<String, Object>>();
+      rows.forEach(row -> byType.put(row.get("event_type"), row));
+      assertThat(byType.get("zeek.dns")).containsEntry("dns_query", domain);
+      assertThat(byType.get("suricata.tls")).containsEntry("tls_server_name", domain);
+      assertThat(byType.get("suricata.http")).containsEntry("http_host", domain);
+      assertThat(byType.get("process.dns")).containsEntry("dns_query", domain);
+      assertThat(byType.get("process.start")).containsEntry("observed_sha256", digest);
+      assertThat(byType.get("suricata.fileinfo")).containsEntry("observed_sha256", digest);
+      assertThat(byType.get("zeek.files")).containsEntry("observed_sha256",digest).containsEntry("connection_uid","native-zeek-1");
+      assertThat(byType.get("process.network")).containsEntry("initiated", true);
+      assertThat(json.writeValueAsString(rows)).doesNotContain("/private", "command_line", "event_json", "message");
+    }
+  }
+
+  @Test
+  void indicatorBatchTypesSelectSignalsAndEvidenceWhileKeepingAllReportingSources() throws Exception {
+    var ip = indicator("ip","192.0.2.7");
+    var domain = indicator("domain","feed.example");
+    var hash = indicator("sha256","ab".repeat(32));
+    insert(-50,"router","SECURITY_ROUTER","edge","zeek.conn",Map.of("dest_ip",ip.value()));
+    insert(-45,"host","AGENT","endpoint","process.network",
+        Map.of("fields",Map.of("DestinationIp",ip.value(),"Initiated","true")));
+    insert(-40,"router","SECURITY_ROUTER","dns","zeek.dns",Map.of("query",domain.value()));
+    insert(-30,"router","SECURITY_ROUTER","files","zeek.files",Map.of("sha256",hash.value(),"uid","file-uid"));
+    insert(-20,"host","AGENT","endpoint","inventory.snapshot",Map.of());
+    insert(-10,"other","SYSLOG","untrusted","zeek.dns",Map.of("query",domain.value()));
+    Instant from = end.minusSeconds(60);
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var ipOnly = reader.readIndicators(from,end,end,List.of(ip));
+      assertThat(ipOnly.signalLastSeen()).isEqualTo(Map.of("ROUTER_FLOW",end.minusSeconds(50)));
+      assertThat(ipOnly.rows()).extracting(row -> row.get("event_type")).containsExactly("process.network","zeek.conn");
+      assertThat(ipOnly.rows().getFirst()).containsEntry("dst_ip",ip.value()).containsEntry("initiated",true);
+      assertThat(ipOnly.rows()).allSatisfy(row -> assertThat(row)
+          .doesNotContainKeys("dns_query","tls_server_name","http_host","observed_sha256"));
+
+      var domainOnly = reader.readIndicators(from,end,end,List.of(domain));
+      assertThat(domainOnly.signalLastSeen()).isEqualTo(Map.of("DOMAIN",end.minusSeconds(40)));
+      assertThat(domainOnly.rows()).singleElement().satisfies(row -> assertThat(row)
+          .containsEntry("dns_query",domain.value()).doesNotContainKey("observed_sha256"));
+      var hashOnly = reader.readIndicators(from,end,end,List.of(hash));
+      assertThat(hashOnly.signalLastSeen()).isEqualTo(Map.of("SHA256",end.minusSeconds(30)));
+      assertThat(hashOnly.rows()).singleElement().satisfies(row -> assertThat(row)
+          .containsEntry("observed_sha256",hash.value()).containsEntry("connection_uid","file-uid")
+          .doesNotContainKeys("dns_query","tls_server_name","http_host"));
+
+      var mixed = reader.readIndicators(from,end,end,List.of(ip,domain,hash));
+      assertThat(mixed.signalLastSeen()).isEqualTo(Map.of("ROUTER_FLOW",end.minusSeconds(50),
+          "DOMAIN",end.minusSeconds(40),"SHA256",end.minusSeconds(30)));
+      assertThat(mixed.rows()).extracting(row -> row.get("id")).containsExactlyInAnyOrder(
+          ipOnly.rows().get(0).get("id"),ipOnly.rows().get(1).get("id"),domainOnly.rows().getFirst().get("id"),
+          hashOnly.rows().getFirst().get("id"));
+      var empty = reader.readIndicators(from,end,end,List.of());
+      assertThat(empty.rows()).isEmpty();
+      assertThat(empty.signalLastSeen()).isEmpty();
+      for (var result : List.of(ipOnly,domainOnly,hashOnly,mixed,empty)) {
+        assertThat(result.sourceLastSeen()).isEqualTo(Map.of("AGENT:endpoint",end.minusSeconds(20),
+            "SECURITY_ROUTER:edge",end.minusSeconds(50),"SECURITY_ROUTER:dns",end.minusSeconds(40),
+            "SECURITY_ROUTER:files",end.minusSeconds(30)));
+        assertThat(result.lastAgentAt()).isEqualTo(end.minusSeconds(20));
+        assertThat(result.lastRouterAt()).isEqualTo(end.minusSeconds(30));
+      }
+    }
+  }
+
+  private PriorityHunt.Indicator indicator(String type, String value) {
+    return new PriorityHunt.Indicator("test-" + type, value, "local", 90, end, null, null, type);
+  }
+
+  @Test
+  void lateActivityUsesArrivalDeltaAndHistoricalEventTimeInBothSchemas() throws Exception {
+    Instant receivedAfter = end.minusSeconds(60), liveFrom = end.minusSeconds(1800);
+    assertThat(reader.lateActivity(receivedAfter,end,liveFrom)).isNull();
+    insert(-7200,"host","AGENT","a","process.network",Map.of("stored_at",end.toString()));
+    insert(-3600,"host","AGENT","a","account.privilege.add",Map.of("stored_at",end.minusSeconds(1).toString()));
+    insert(-10800,"host","AGENT","a","auth.login.success",Map.of("stored_at",receivedAfter.toString()));
+    insert(-10000,"host","AGENT","a","auth.login.failure",Map.of("stored_at",end.plusSeconds(1).toString()));
+    insert(-8000,"host","AGENT","a","process.start",Map.of()); // Legacy fallback uses observed_at
+    insert(-9000,"host","SYSLOG","s","auth.login.failure",Map.of("stored_at",end.toString()));
+    insert(-1800,"host","AGENT","a","process.start",Map.of("stored_at",end.toString()));
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var late = reader.lateActivity(receivedAfter,end,liveFrom);
+      assertThat(late.first()).isEqualTo(end.minusSeconds(7200));
+      assertThat(late.last()).isEqualTo(end.minusSeconds(3600));
+    }
+  }
+
+  @Test
+  void accountActivityScopesProcessEvidenceToActiveAuthSourcesAndUsesRoleSpecificWindowsIds() throws Exception {
+    insert(-50, "host", "AGENT", "agent", "auth.login.failure", Map.of("event_id", 4625, "actor", "wrong",
+        "fields", Map.of("SubjectLogonId", "0x3e7", "TargetUserName", "alice", "TargetDomainName", "CORP")));
+    insert(-40, "host", "AGENT", "agent", "auth.login.success",
+        Map.of("event_id", 4624, "fields", Map.of("TargetUserName","alice", "TargetLogonId","0x1234")));
+    insert(-30, "host", "AGENT", "agent", "auth.privilege.assigned",
+        Map.of("event_id", 4672, "fields", Map.of("SubjectUserName","alice", "SubjectDomainName", "CORP", "SubjectLogonId","0x1234")));
+    insert(-28, "host", "AGENT", "agent", "account.privilege.add",
+        Map.of("event_id",4732,"fields",Map.of("SubjectUserName","admin","MemberSid","S-1-5-21-100",
+            "TargetSid","S-1-5-32-544","ProviderName","Microsoft-Windows-Security-Auditing","Channel","Security")));
+    insert(-27,"host","AGENT","agent","auth.privilege.sudo",Map.of("actor","root","program","sudo",
+        "message","alice : TTY=unknown ; PWD=/tmp ; USER=root ; COMMAND=/usr/bin/private-argument USER=someone"));
+    insert(-25, "host", "AGENT", "agent", "process.start",
+        Map.of("event_id", 1, "fields", Map.of("User","CORP\\alice", "LogonGuid","wrong-namespace",
+            "LogonId","0x1234", "ProcessGuid","proc-1")));
+    insert(-20, "host", "AGENT", "agent", "process.network",
+        Map.of("event_id", 3, "fields", Map.of("User","CORP\\alice", "Initiated","true", "ProcessGuid","proc-1")));
+    execute("INSERT INTO " + database + ".manager_events SELECT fromUnixTimestamp64Milli(" +
+        end.minusSeconds(5).toEpochMilli() + "), 'host','AGENT','other','process.network','INFO',"
+        + "concat('{\"dedup_key\":\"',toString(number),'\"}') FROM numbers(4097)");
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database, storage.readModel(true))); storage.readModel(true); }
+      var result = reader.readActivity(end.minusSeconds(60), end, end);
+      assertThat(result.truncated()).isFalse();
+      assertThat(result.rows()).hasSize(7);
+      var byType = new HashMap<Object, Map<String,Object>>();
+      result.rows().forEach(row -> byType.put(row.get("event_type"),row));
+      assertThat(byType.get("auth.login.failure")).containsEntry("actor","alice").containsEntry("realm","CORP")
+          .containsEntry("session_id","");
+      assertThat(byType.get("auth.login.success")).containsEntry("session_id","0x1234");
+      assertThat(byType.get("auth.privilege.assigned")).containsEntry("actor","alice").containsEntry("realm","CORP")
+          .containsEntry("session_id","0x1234");
+      assertThat(byType.get("process.start")).containsEntry("process_guid","proc-1").containsEntry("session_id","0x1234");
+      assertThat(byType.get("process.network")).containsEntry("actor","CORP\\alice").containsEntry("initiated",true);
+      assertThat(byType.get("account.privilege.add")).containsEntry("member_sid","S-1-5-21-100")
+          .containsEntry("group_sid","S-1-5-32-544").containsEntry("actor","admin").containsEntry("channel","Security");
+      assertThat(byType.get("auth.privilege.sudo")).containsEntry("sudo_caller","alice").containsEntry("sudo_run_as","root");
+      assertThat(json.writeValueAsString(result.rows())).doesNotContain("private-argument", "message");
+      assertThat(result.sourceLastSeen()).containsKey("AGENT:other");
+      assertThat(result.signalLastSeen()).containsEntry("AUTH",end.minusSeconds(40))
+          .containsEntry("PROCESS_NETWORK",end.minusSeconds(5));
+    }
+  }
+
+  @Test
+  void tooManyReportingSensorsAffectsCoverageButLeavesCompleteEvidenceUsable() throws Exception {
+    execute("INSERT INTO " + database + ".manager_events SELECT fromUnixTimestamp64Milli(" +
+        end.minusSeconds(10).toEpochMilli() + "), 'host', 'AGENT', toString(number),'process.start','INFO',"
+        + "'{}' FROM numbers(1025)");
+    var result = reader.read(end.minusSeconds(60), end, end, List.of("192.0.2.1"));
+    assertThat(result.coverageTruncated()).isTrue();
+    assertThat(result.truncated()).isFalse();
+    assertThat(result.sourceLastSeen()).hasSize(1024);
+    assertThat(result.lastAgentAt()).isEqualTo(end.minusSeconds(10));
+  }
+
+  @Test
+  void nativeNoticesUseAnUnambiguousAuthenticatedWireParentAndCollapseFiveDerivedRules() throws Exception {
+    String dst = "8.8.8.8";
+    var wireData = Map.of("uid","Cn1","id.orig_h","10.0.0.1","id.resp_h",dst,"proto","tcp");
+    insert(-35,"router","SECURITY_ROUTER","edge","zeek.conn",Map.of("event_id","wire","raw",Map.of("data",wireData)));
+    var noticeData = Map.of("conn",Map.of("uid","Cn1"),"msg","private notice payload");
+    for (int i = 0; i < 5; i++) insert(-30+i,"router","SECURITY_ROUTER","edge","zeek.notice",
+        Map.of("event_id","n"+i,"raw",Map.of("data",noticeData)));
+    insert(-34,"router","AGENT","edge","zeek.notice",Map.of("event_id","forged","raw",Map.of("data",noticeData)));
+    insert(-34,"router","SECURITY_ROUTER","edge","zeek.notice",Map.of("event_id","late","stored_at",end.plusSeconds(5).toString(),"raw",Map.of("data",noticeData)));
+    insert(-34,"router","SECURITY_ROUTER","other","zeek.notice",Map.of("event_id","other-source","raw",Map.of("data",noticeData)));
+    insert(-20,"router","SECURITY_ROUTER","edge","zeek.conn",
+        Map.of("event_id","wire2","raw",Map.of("data",Map.of("uid","Cn2","id.resp_h",dst))));
+    insert(-19,"router","SECURITY_ROUTER","edge","zeek.conn",
+        Map.of("event_id","reused","raw",Map.of("data",Map.of("uid","Cn2","id.resp_h","8.8.4.4"))));
+    insert(-18,"router","SECURITY_ROUTER","edge","zeek.notice",
+        Map.of("event_id","ambiguous","raw",Map.of("data",Map.of("uid","Cn2"))));
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var wires = reader.read(end.minusSeconds(60),end,end,List.of(dst)).rows();
+      var evidence = new ArrayList<PriorityHunt.Evidence>();
+      for (var wire : wires) evidence.add(new PriorityHunt.Evidence(String.valueOf(wire.get("id")), "edge", "zeek.conn",
+          Instant.parse(String.valueOf(wire.get("at"))), "wire"));
+      var match = new PriorityHunt.Match("group","candidate","a","a","10.0.0.1",dst,"edge","P1","HIGH",
+          end.minusSeconds(35),end.minusSeconds(20),2,List.of(),List.of(),evidence);
+      var enriched = new PriorityHuntRouterNotices(storage).enrich(List.of(match),wires,end).getFirst();
+      assertThat(enriched.evidence()).hasSize(3);
+      var receipt = enriched.evidence().getLast();
+      assertThat(receipt.relation()).isEqualTo("DERIVED");
+      assertThat(receipt.at()).isEqualTo(end.minusSeconds(30));
+      assertThat(receipt.originId()).isEqualTo(evidence.stream().filter(e -> e.at().equals(end.minusSeconds(35))).findFirst().orElseThrow().originId());
+      assertThat(receipt.summary()).doesNotContain("private");
+    }
+  }
+
+  private void insert(long seconds, String asset, String sourceType, String source, String type, Map<String, ?> payload)
+      throws Exception {
+    var row = Map.of("observed_at", end.plusSeconds(seconds).toString().replace('T', ' ').replace("Z", ""),
+        "asset_uid", asset, "source_type", sourceType, "source_id", source, "event_type", type,
+        "event_json", json.writeValueAsString(payload));
+    execute("INSERT INTO " + database + ".manager_events FORMAT JSONEachRow\n" + json.writeValueAsString(row));
+  }
+
+  private void execute(String sql) throws Exception {
+    var response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(endpoint)).timeout(Duration.ofSeconds(30))
+        .header("X-ClickHouse-User", "huntqa").header("X-ClickHouse-Key", "huntqa-local-only")
+        .POST(HttpRequest.BodyPublishers.ofString(sql)).build(), HttpResponse.BodyHandlers.ofString());
+    assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+  }
+}

@@ -1,5 +1,7 @@
 package org.castrelyx.manager.web;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -73,4 +75,35 @@ public class AsuswrtInventoryController {
   private record RouterSource(String assetUid, String sourceId) {}
 
   public record RouterTopology(String assetUid, Map<String, ClickHouseClient.TopologySnapshot> sections) {}
+
+  public record ObservedRouter(String sourceId, String assetUid, Map<String, ClickHouseClient.TopologySnapshot> sections) {}
+  public record LogicalInventory(List<ObservedRouter> routers, List<ClickHouseClient.TopologyInterface> interfaces, List<String> unavailable) {}
+
+  @GetMapping("/topology/structure")
+  public LogicalInventory structure() {
+    var unavailable = new ArrayList<String>();
+    var routers = new ArrayList<ObservedRouter>();
+    var names = new HashMap<String, String>();
+    List<ClickHouseClient.TopologyInterface> interfaces = List.of();
+    try {
+      jdbc.query(REGISTERED_ROUTERS, (row, index) -> new RouterSource(row.getString("asset_uid"), row.getString("source_id")))
+          .forEach(source -> names.put(source.sourceId(), source.assetUid()));
+    } catch (org.springframework.dao.DataAccessException e) {
+      unavailable.add("등록 자산 이름");
+    }
+    try {
+      clickHouse.queryRecentRouterStructure().forEach((source, sections) ->
+          routers.add(new ObservedRouter(source, names.get(source), sections)));
+    } catch (RuntimeException e) {
+      unavailable.add("라우터 수집값");
+    }
+    try {
+      interfaces = clickHouse.queryTopologyInterfaces();
+    } catch (RuntimeException e) {
+      unavailable.add("에이전트 인터페이스");
+    }
+    if (unavailable.contains("라우터 수집값") && unavailable.contains("에이전트 인터페이스"))
+      throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Logical network inventory unavailable");
+    return new LogicalInventory(routers, interfaces, unavailable);
+  }
 }

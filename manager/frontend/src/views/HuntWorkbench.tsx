@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Download,
   FileSearch,
-  Filter,
   Play,
   Plus,
   Save,
@@ -40,11 +39,15 @@ import {
 import type { Asset, Role } from "../lib/types";
 import "./hunt-workbench.css";
 import { HuntOperations } from "./HuntOperations";
+import { PriorityCases } from "./PriorityCases";
 import { HuntFilterEditor } from "./HuntFilterEditor";
 import { HuntAggregationPanel } from "./HuntAggregationPanel";
 import { HuntRelationsPanel } from "./HuntRelationsPanel";
 import { HuntCaseCollaboration } from "./HuntCaseCollaboration";
 import { HuntExceptionRequest } from "./HuntExceptions";
+import { HuntGuide, type HuntTab } from "./HuntGuide";
+import { HuntField, HuntHelp } from "./HuntHelp";
+import { huntFieldHelp, huntValueHelp, operatorHelp } from "./huntHelpText";
 import {
   appendFilter,
   operatorLabels,
@@ -55,12 +58,32 @@ import {
 } from "../lib/huntFilters";
 
 const tabs = [
+  ["priority", "우선 조사"],
   ["explore", "탐색"],
   ["entities", "엔터티"],
   ["scenarios", "헌팅 시나리오"],
   ["investigations", "조사"],
   ["operations", "규칙·운영"],
 ] as const;
+const caseStatusHelp: Record<string, string> = {
+  DRAFT: "조사 범위와 가설을 정리하는 단계입니다.",
+  INVESTIGATING: "증거를 모으고 가설을 확인하는 단계입니다.",
+  REVIEW: "독립 검토자가 제출한 조사와 증거를 검토하고 있습니다.",
+  CLOSED: "검토를 마친 조사입니다. 필요한 경우 협업 절차에서 재개할 수 있습니다.",
+};
+const verdictHelp: Record<string, string> = {
+  UNDETERMINED: "가설에 대한 판단을 아직 기록하지 않았습니다.",
+  CONFIRMED: "확인한 근거가 조사 가설을 뒷받침합니다.",
+  REFUTED: "확인한 근거가 조사 가설과 일치하지 않습니다.",
+  INSUFFICIENT: "현재 확보한 자료로는 가설을 판단하기 어렵습니다.",
+};
+const readinessHelp: Record<string, string> = {
+  READY: "현재 범위에 필요한 필드와 설정이 있어 분석을 실행했습니다.",
+  UNAVAILABLE: "선택한 범위에서 필요한 종류의 이벤트를 수집하지 못했습니다.",
+  PARTIAL: "일부 이벤트는 있지만 가설 검증에 필요한 필드가 부족합니다.",
+  NEEDS_CONFIGURATION: "조직 룩업에 필요한 설정이 있어야 이 가설을 확인할 수 있습니다.",
+  WARMING_UP: "평소 활동과 비교할 14일치 기준선이 준비되는 중입니다.",
+};
 const statusNames: Record<string, string> = {
   QUEUED: "실행 대기",
   RUNNING: "전체 범위 조회 중",
@@ -116,12 +139,16 @@ export function HuntWorkbench({
   assets,
   role,
   onLegacy,
+  onOpenAsset,
+  initialInvestigation,
 }: {
   assets: Asset[];
   role: Role;
   onLegacy: () => void;
+  onOpenAsset?: (uid: string) => void;
+  initialInvestigation?: HuntResource;
 }) {
-  const [tab, setTab] = useState<string>("explore");
+  const [tab, setTab] = useState<HuntTab>(initialInvestigation ? "investigations" : "priority");
   const [from, setFrom] = useState(() =>
     new Date(Date.now() - 3_600_000).toISOString(),
   );
@@ -174,11 +201,13 @@ export function HuntWorkbench({
   const caseReadGeneration = useRef(0);
   const poll = useRef<AbortController | null>(null);
   const detailRef = useRef<HTMLElement>(null);
+  const tabsRef = useRef<HTMLElement>(null);
   const currentJobId = useRef<string | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const revealDetail = useRef(false);
   const busy = pending || job?.state === "QUEUED" || job?.state === "RUNNING";
   const canEdit = role !== "VIEWER";
+  const conditionType = fields.find((item) => item.name === field)?.type ?? "ip";
   const caseCanEdit =
     canEdit &&
     (!edit ||
@@ -519,6 +548,21 @@ export function HuntWorkbench({
     setAudit([]);
     await refreshCaseEvidence(item.id);
   }
+  function openPriorityCase(item: HuntResource) {
+    setTab("investigations");
+    if (caseSelection.current === item.id) return;
+    const hasDraft = edit ? caseDirty : Boolean(caseTitle || hypothesis || notes || shared || verdict !== "UNDETERMINED" || caseStatus !== "INVESTIGATING");
+    if (hasDraft && !window.confirm("다른 조사를 열면 작성 중인 조사 초안이 닫힙니다. 계속할까요?")) return;
+    setInvestigations(previous => [item, ...previous.filter(value => value.id !== item.id)]);
+    setInvestigationId(item.id);
+    void openCase(item);
+  }
+  useEffect(() => {
+    if (initialInvestigation) {
+      setInvestigationId(initialInvestigation.id);
+      void openCase(initialInvestigation);
+    }
+  }, [initialInvestigation]);
   function clearCaseEditor() {
     caseSelection.current = null;
     caseReadGeneration.current++;
@@ -765,47 +809,8 @@ export function HuntWorkbench({
     </div>
   );
 
-  return (
-    <ViewFrame
-      title="Threat Hunting"
-      subtitle="데이터를 탐색하고, 가설을 검증하고, 증거로 조사를 이어갑니다."
-      actions={
-        <button type="button" onClick={onLegacy}>
-          <ArrowLeft size={14} />
-          기존 분석
-        </button>
-      }
-    >
-      <nav className="hw-tabs" aria-label="헌팅 작업 공간">
-        {tabs.map(([key, name]) => (
-          <button
-            key={key}
-            type="button"
-            aria-current={tab === key ? "page" : undefined}
-            onClick={() => setTab(key)}
-          >
-            {name}
-            {key === "scenarios" && <span>{scenarios.length || 48}</span>}
-          </button>
-        ))}
-      </nav>
-      {error && (
-        <div className="hw-feedback hw-error" role="alert">
-          <span>{error}</span>
-          <button
-            type="button"
-            onClick={() => setError("")}
-            aria-label="오류 메시지 닫기"
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
-      {notice && (
-        <div className="hw-feedback" role="status">
-          <span>{notice}</span>
-        </div>
-      )}
+  const searchPanel = tab !== "priority" && (
+    <>
       <section
         className="data-panel hw-search-panel"
         aria-label="공통 조회 조건"
@@ -817,8 +822,13 @@ export function HuntWorkbench({
           }}
           className="hw-query-form"
         >
-          <label className="hw-search">
-            <Search size={17} />
+          <HuntField
+            label="검색어"
+            className="hw-grow-field"
+            help={canEdit
+              ? "선택한 기간에서 IP, 도메인 또는 메시지의 일부를 찾습니다. 비워 두면 검색어 필터를 적용하지 않습니다."
+              : "전체 원문 검색에는 분석가 권한이 필요합니다. 아래 조건 필드와 조건 값으로 범위를 좁힐 수 있습니다."}
+          >
             <input
               aria-label="헌팅 검색어"
               disabled={role === "VIEWER"}
@@ -830,25 +840,20 @@ export function HuntWorkbench({
               onChange={(event) => setSearch(event.target.value)}
               maxLength={512}
             />
-          </label>
-          {role === "VIEWER" && (
-            <p id="hw-viewer-search-help" className="hw-hint">
-              조회 사용자는 필드 조건으로 검색하세요. 원문 전체 검색에는 분석가
-              권한이 필요합니다.
-            </p>
-          )}
-          <select
-            aria-label="관측 자산"
-            value={asset}
-            onChange={(event) => setAsset(event.target.value)}
+          </HuntField>
+          <HuntField
+            label="관측 자산"
+            help="이벤트를 수집한 자산으로 범위를 좁힙니다. 자산을 모르면 모든 관측 자산으로 시작하세요."
           >
-            <option value="">모든 관측 자산</option>
-            {assets.map((item) => (
-              <option value={item.assetUid} key={item.assetUid}>
-                {item.name || item.assetUid}
-              </option>
-            ))}
-          </select>
+            <select value={asset} onChange={(event) => setAsset(event.target.value)}>
+              <option value="">모든 관측 자산</option>
+              {assets.map((item) => (
+                <option value={item.assetUid} key={item.assetUid}>
+                  {item.name || item.assetUid}
+                </option>
+              ))}
+            </select>
+          </HuntField>
           <button type="submit" className="hw-primary" disabled={busy}>
             <Play size={15} />
             조회 실행
@@ -872,9 +877,14 @@ export function HuntWorkbench({
             </button>
           )}
         </form>
+        {!canEdit && (
+          <p id="hw-viewer-search-help" className="hw-hint">
+            조회 사용자는 필드 조건으로 검색하세요. 원문 전체 검색에는 분석가
+            권한이 필요합니다.
+          </p>
+        )}
         <div className="hw-timebar">
-          <label>
-            시작
+          <HuntField label="시작" help="이 시각부터 관측된 이벤트를 조회합니다. 브라우저의 시간대를 사용합니다.">
             <input
               type="datetime-local"
               step="0.001"
@@ -889,9 +899,8 @@ export function HuntWorkbench({
               }
               required
             />
-          </label>
-          <label>
-            종료
+          </HuntField>
+          <HuntField label="종료" help="이 시각 직전까지 관측된 이벤트를 조회합니다. 시작부터 최대 30일까지 선택할 수 있습니다.">
             <input
               type="datetime-local"
               step="0.001"
@@ -906,7 +915,7 @@ export function HuntWorkbench({
               }
               required
             />
-          </label>
+          </HuntField>
           <div className="hw-quick-ranges">
             {[
               [1, "1시간"],
@@ -926,56 +935,54 @@ export function HuntWorkbench({
           <span>현재 브라우저 시간대 · 최대 30일</span>
         </div>
         <div className="hw-filterbar">
-          <Filter size={14} />
-          <select
-            aria-label="조건 필드"
-            value={field}
-            onChange={(event) => {
-              setField(event.target.value);
-              if (
-                !operators(
-                  fields.find((item) => item.name === event.target.value)
-                    ?.type ?? "string",
-                ).includes(operator)
-              )
-                setOperator("eq");
-            }}
-          >
-            {(fields.length
-              ? fields
-              : [{ name: "src_ip", label: "출발지 IP", type: "ip" }]
-            ).map((item) => (
-              <option value={item.name} key={item.name}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="조건 연산자"
-            value={operator}
-            onChange={(event) => setOperator(event.target.value)}
-          >
-            {operators(fields.find((item) => item.name === field)?.type ?? "ip")
-              .filter((op) => !["in", "not_in"].includes(op))
-              .map((op) => (
-                <option value={op} key={op}>
-                  {operatorLabels[op]}
+          <HuntField label="조건 필드" help={huntFieldHelp(field)}>
+            <select
+              value={field}
+              onChange={(event) => {
+                setField(event.target.value);
+                if (
+                  !operators(
+                    fields.find((item) => item.name === event.target.value)
+                      ?.type ?? "string",
+                  ).includes(operator)
+                )
+                  setOperator("eq");
+              }}
+            >
+              {(fields.length
+                ? fields
+                : [{ name: "src_ip", label: "출발지 IP", type: "ip" }]
+              ).map((item) => (
+                <option value={item.name} key={item.name}>
+                  {item.label}
                 </option>
               ))}
-          </select>
-          <input
-            aria-label="조건 값"
-            placeholder="조건 값"
-            value={value}
-            disabled={operator === "exists"}
-            onChange={(event) => setValue(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                addFilter(field, operator, value);
-              }
-            }}
-          />
+            </select>
+          </HuntField>
+          <HuntField label="조건 연산자" help={operatorHelp[operator]}>
+            <select value={operator} onChange={(event) => setOperator(event.target.value)}>
+              {operators(conditionType)
+                .filter((op) => !["in", "not_in"].includes(op))
+                .map((op) => (
+                  <option value={op} key={op}>
+                    {operatorLabels[op]}
+                  </option>
+                ))}
+            </select>
+          </HuntField>
+          <HuntField label="조건 값" className="hw-grow-field" help={huntValueHelp(conditionType, operator)}>
+            <input
+              value={value}
+              disabled={operator === "exists"}
+              onChange={(event) => setValue(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  addFilter(field, operator, value);
+                }
+              }}
+            />
+          </HuntField>
           <button
             type="button"
             onClick={() => addFilter(field, operator, value)}
@@ -995,14 +1002,13 @@ export function HuntWorkbench({
           )}
         </div>
         <HuntFilterEditor value={filter} fields={fields} onChange={setFilter} />
-        <label className="hw-relations-toggle">
+        <HuntField label="관계 분석 포함" checkbox help="조회할 때 이벤트에 기록된 프로세스 계층과 네트워크 연결을 함께 분석합니다. 관계가 많으면 조회에 시간이 더 걸릴 수 있습니다.">
           <input
             type="checkbox"
             checked={includeRelations}
             onChange={(event) => setIncludeRelations(event.target.checked)}
           />
-          관계 분석 포함
-        </label>
+        </HuntField>
         {saveOpen && (
           <form
             className="hw-inline-form"
@@ -1010,22 +1016,21 @@ export function HuntWorkbench({
               void saveSearch(event);
             }}
           >
-            <input
-              aria-label="저장 검색 이름"
-              placeholder="저장 검색 이름"
-              value={saveTitle}
-              onChange={(event) => setSaveTitle(event.target.value)}
-              required
-              maxLength={240}
-            />
-            <label>
+            <HuntField label="저장 검색 이름" className="hw-grow-field" help="나중에 기간과 조회 조건을 불러올 때 알아볼 이름을 입력하세요.">
+              <input
+                value={saveTitle}
+                onChange={(event) => setSaveTitle(event.target.value)}
+                required
+                maxLength={240}
+              />
+            </HuntField>
+            <HuntField label="조직에 공유" checkbox help="체크하면 조직 사용자도 이 검색 조건을 불러올 수 있습니다. 각 사용자의 열람 권한이 적용됩니다.">
               <input
                 type="checkbox"
                 checked={queryShared}
                 onChange={(event) => setQueryShared(event.target.checked)}
               />
-              조직에 공유
-            </label>
+            </HuntField>
             <button type="submit" disabled={pending}>
               <Save size={14} />
               저장
@@ -1040,27 +1045,94 @@ export function HuntWorkbench({
           결과입니다.
         </p>
       )}
+    </>
+  );
+
+  return (
+    <ViewFrame
+      title="Threat Hunting"
+      subtitle="자동 분석이 찾은 사례의 근거를 확인하고 조사를 시작하세요."
+      actions={
+        <button type="button" onClick={onLegacy}>
+          <ArrowLeft size={14} />
+          기존 분석
+        </button>
+      }
+    >
+      <nav className="hw-tabs" aria-label="헌팅 작업 공간" ref={tabsRef}>
+        {tabs.map(([key, name]) => (
+          <button
+            key={key}
+            type="button"
+            data-hunt-tab={key}
+            aria-current={tab === key ? "page" : undefined}
+            onClick={() => setTab(key)}
+          >
+            {name}
+            {key === "scenarios" && <span>{scenarios.length || 48}</span>}
+          </button>
+        ))}
+      </nav>
+      <HuntGuide
+        tab={tab}
+        canEdit={canEdit}
+        onOpenTab={(next) => {
+          setTab(next);
+          tabsRef.current?.querySelector<HTMLButtonElement>(`[data-hunt-tab="${next}"]`)?.focus();
+        }}
+      />
+      {error && (
+        <div className="hw-feedback hw-error" role="alert">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError("")}
+            aria-label="오류 메시지 닫기"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      {notice && (
+        <div className="hw-feedback" role="status">
+          <span>{notice}</span>
+        </div>
+      )}
+      {tab === "priority" && <PriorityCases role={role} assets={assets} onOpenAsset={onOpenAsset} onOpenInvestigation={openPriorityCase} />}
+      {tab !== "investigations" && searchPanel}
 
       {tab === "explore" && (
         <>
           <div className="hw-stats">
             <div>
-              <span>일치 이벤트</span>
+              <span className="hw-label-with-help">
+                일치 이벤트
+                <HuntHelp label="일치 이벤트">조회 조건에 맞는 전체 이벤트 수입니다. 같은 원본의 중복 기록을 제외합니다.</HuntHelp>
+              </span>
               <strong>{count(result?.summary.total)}</strong>
               <small>선택 기간 전체 · 중복 제거</small>
             </div>
             <div>
-              <span>관측 자산</span>
+              <span className="hw-label-with-help">
+                관측 자산
+                <HuntHelp label="관측 자산 수">이벤트를 관측한 서로 다른 자산의 수입니다. 라우터가 관측한 통신의 실제 시작 장치는 근거에서 확인하세요.</HuntHelp>
+              </span>
               <strong>{count(result?.summary.assets)}</strong>
               <small>통신 주체와 센서는 구분됩니다</small>
             </div>
             <div>
-              <span>주소 필드 보유</span>
+              <span className="hw-label-with-help">
+                주소 필드 보유
+                <HuntHelp label="주소 필드 보유">출발지 IP가 기록된 이벤트 수입니다. 주소를 기준으로 관련 활동을 조회할 때 쓰세요.</HuntHelp>
+              </span>
               <strong>{count(result?.summary.addresses)}</strong>
               <small>조사 연결에 사용할 기록</small>
             </div>
             <div>
-              <span>조회 상태</span>
+              <span className="hw-label-with-help">
+                조회 상태
+                <HuntHelp label="조회 상태">마지막 조회 작업의 상태입니다. 조회 완료 후 조건을 바꾸면 조회 실행을 눌러 결과를 갱신하세요.</HuntHelp>
+              </span>
               <strong className="hw-job-state">
                 {job ? (statusNames[job.state] ?? job.state) : "실행 전"}
               </strong>
@@ -1081,10 +1153,13 @@ export function HuntWorkbench({
                       ?.title
                   }
                 </h3>
-                <span
-                  className={`hw-tag ${result.scenario.readiness === "READY" ? "hw-ready" : ""}`}
-                >
-                  {statusNames[result.scenario.readiness]}
+                <span className="hw-label-with-help">
+                  <span className={`hw-tag ${result.scenario.readiness === "READY" ? "hw-ready" : ""}`}>
+                    {statusNames[result.scenario.readiness]}
+                  </span>
+                  {readinessHelp[result.scenario.readiness] && (
+                    <HuntHelp label="시나리오 실행 상태">{readinessHelp[result.scenario.readiness]}</HuntHelp>
+                  )}
                 </span>
               </div>
               <div className="hw-result-body">
@@ -1316,10 +1391,8 @@ export function HuntWorkbench({
               </div>
               {table}
               <div className="hw-pagination">
-                <label>
-                  페이지 크기
+                <HuntField label="페이지 크기" className="hw-field-inline" help="이벤트 표에서 한 페이지에 표시할 최대 건수입니다. 전체 기간의 집계 범위는 같습니다.">
                   <select
-                    aria-label="페이지 크기"
                     value={pageSize}
                     onChange={(event) =>
                       setPageSize(Number(event.target.value))
@@ -1334,7 +1407,7 @@ export function HuntWorkbench({
                       <option value={pageSize}>{pageSize}건</option>
                     )}
                   </select>
-                </label>
+                </HuntField>
                 <span>
                   {page
                     ? `${pageHistory.length}페이지 · ${page.items.length}건 표시`
@@ -1429,8 +1502,7 @@ export function HuntWorkbench({
                   </div>
                   {canEdit && (
                     <div className="hw-pin">
-                      <label>
-                        증거를 저장할 조사
+                      <HuntField label="증거를 저장할 조사" help="현재 이벤트의 사본을 보관할 조사 기록을 고르세요. 새 조사 기록은 조사 탭에서 먼저 저장할 수 있습니다.">
                         <select
                           aria-label="증거 대상 조사"
                           value={investigationId}
@@ -1449,7 +1521,7 @@ export function HuntWorkbench({
                               </option>
                             ))}
                         </select>
-                      </label>
+                      </HuntField>
                       <button
                         type="button"
                         className="hw-primary"
@@ -1502,32 +1574,35 @@ export function HuntWorkbench({
               void run(undefined, spec);
             }}
           >
-            <select
-              aria-label="엔터티 종류"
-              value={entityType}
-              onChange={(event) => setEntityType(event.target.value)}
+            <HuntField label="엔터티 종류" help={huntFieldHelp(entityType)}>
+              <select value={entityType} onChange={(event) => setEntityType(event.target.value)}>
+                {[
+                  "src_ip",
+                  "dst_ip",
+                  "actor",
+                  "domain",
+                  "process_id",
+                  "connection_uid",
+                  "community_id",
+                ].map((name) => (
+                  <option key={name} value={name}>
+                    {fieldLabel(name)}
+                  </option>
+                ))}
+              </select>
+            </HuntField>
+            <HuntField
+              label="엔터티 값"
+              className="hw-grow-field"
+              help={huntValueHelp(fields.find((item) => item.name === entityType)?.type ?? "string", "eq")}
             >
-              {[
-                "src_ip",
-                "dst_ip",
-                "actor",
-                "domain",
-                "process_id",
-                "connection_uid",
-                "community_id",
-              ].map((name) => (
-                <option key={name} value={name}>
-                  {fieldLabel(name)}
-                </option>
-              ))}
-            </select>
-            <input
-              aria-label="엔터티 값"
-              placeholder="조사할 주소·계정·도메인·연결 ID"
-              value={entityValue}
-              onChange={(event) => setEntityValue(event.target.value)}
-              required
-            />
+              <input
+                placeholder="조사할 주소·계정·도메인·연결 ID"
+                value={entityValue}
+                onChange={(event) => setEntityValue(event.target.value)}
+                required
+              />
+            </HuntField>
             <button className="hw-primary" type="submit" disabled={busy}>
               <Search size={15} />
               관련 활동 조회
@@ -1550,12 +1625,12 @@ export function HuntWorkbench({
                 필드·룩업·기준선을 확인합니다.
               </p>
             </div>
-            <input
-              aria-label="시나리오 검색"
-              placeholder="시나리오 검색"
-              value={scenarioSearch}
-              onChange={(event) => setScenarioSearch(event.target.value)}
-            />
+            <HuntField label="시나리오 검색" help="시나리오의 이름, ID 또는 영역을 입력해 목록을 좁힙니다.">
+              <input
+                value={scenarioSearch}
+                onChange={(event) => setScenarioSearch(event.target.value)}
+              />
+            </HuntField>
           </div>
           <div className="hw-category-tabs">
             <button
@@ -1596,9 +1671,20 @@ export function HuntWorkbench({
                   <h3>{item.title}</h3>
                   <p>{item.hypothesis}</p>
                   <div className="hw-scenario-meta">
-                    <span>{item.windowMinutes}분 구간</span>
-                    <span>기준 {item.threshold.toLocaleString()}</span>
-                    {item.baseline && <span>14일 기준선</span>}
+                    <span className="hw-label-with-help">
+                      {item.windowMinutes}분 구간
+                      <HuntHelp label={`${item.id} 구간`}>이 길이의 시간 범위 안에서 관련 기록을 묶어 확인합니다.</HuntHelp>
+                    </span>
+                    <span className="hw-label-with-help">
+                      기준 {item.threshold.toLocaleString()}
+                      <HuntHelp label={`${item.id} 기준`}>이 시나리오가 후보를 표시할 때 사용하는 기준값입니다. 어떤 값을 비교하는지는 필요 데이터·조사 절차에서 확인하세요.</HuntHelp>
+                    </span>
+                    {item.baseline && (
+                      <span className="hw-label-with-help">
+                        14일 기준선
+                        <HuntHelp label={`${item.id} 기준선`}>이전 14일의 관측 기록을 평소 활동의 비교 기준으로 사용합니다.</HuntHelp>
+                      </span>
+                    )}
                   </div>
                   <details>
                     <summary>필요 데이터·조사 절차</summary>
@@ -1717,8 +1803,7 @@ export function HuntWorkbench({
                 void saveCase(event);
               }}
             >
-              <label>
-                조사 제목
+              <HuntField label="조사 제목" help="나중에 목록에서 찾을 수 있도록 주요 자산과 확인할 활동을 간단히 적으세요.">
                 <input
                   aria-label="조사 제목"
                   value={caseTitle}
@@ -1727,9 +1812,8 @@ export function HuntWorkbench({
                   maxLength={240}
                   disabled={!caseCanEdit}
                 />
-              </label>
-              <label>
-                검증할 가설
+              </HuntField>
+              <HuntField label="검증할 가설" help="어떤 활동이 어느 자산과 시간에 발생했는지, 로그로 확인할 수 있는 문장으로 적으세요.">
                 <textarea
                   aria-label="조사 가설"
                   value={hypothesis}
@@ -1737,10 +1821,9 @@ export function HuntWorkbench({
                   rows={3}
                   disabled={!caseCanEdit}
                 />
-              </label>
+              </HuntField>
               <div className="hw-case-selects">
-                <label>
-                  진행 상태
+                <HuntField label="진행 상태" help={caseStatusHelp[caseStatus] ?? "조사가 진행 중인 단계를 선택하세요."}>
                   <select
                     aria-label="조사 진행 상태"
                     value={caseStatus}
@@ -1758,9 +1841,8 @@ export function HuntWorkbench({
                       <option value="CLOSED">종료 · 협업 절차에서 재개</option>
                     )}
                   </select>
-                </label>
-                <label>
-                  가설 판정
+                </HuntField>
+                <HuntField label="가설 판정" help={verdictHelp[verdict] ?? "현재 근거로 판단할 수 있는 결과를 선택하세요."}>
                   <select
                     aria-label="조사 판정"
                     value={verdict}
@@ -1772,10 +1854,9 @@ export function HuntWorkbench({
                     <option value="REFUTED">반증됨</option>
                     <option value="INSUFFICIENT">자료 부족</option>
                   </select>
-                </label>
+                </HuntField>
               </div>
-              <label>
-                분석 메모·한계
+              <HuntField label="분석 메모·한계" help="확인한 근거, 승인된 작업 같은 다른 가능성, 빈 수집 구간과 다음 확인 항목을 기록하세요.">
                 <textarea
                   aria-label="조사 메모"
                   value={notes}
@@ -1783,10 +1864,10 @@ export function HuntWorkbench({
                   rows={5}
                   disabled={!caseCanEdit}
                 />
-              </label>
+              </HuntField>
               {canEdit && (
                 <div className="hw-editor-actions">
-                  <label>
+                  <HuntField label="조직 공유" checkbox help="체크하면 조직 사용자가 권한에 허용된 범위에서 이 조사와 증거를 열람할 수 있습니다.">
                     <input
                       type="checkbox"
                       checked={shared}
@@ -1796,8 +1877,7 @@ export function HuntWorkbench({
                         (!caseWorkflow?.permissions.manage || !caseCanEdit)
                       }
                     />
-                    조직 공유
-                  </label>
+                  </HuntField>
                   <button
                     type="submit"
                     className="hw-primary"
@@ -1821,7 +1901,10 @@ export function HuntWorkbench({
               />
             )}
             <div className="hw-evidence">
-              <h4>고정 증거 · {evidence.length}</h4>
+              <h4 className="hw-label-with-help">
+                고정 증거 · {evidence.length}
+                <HuntHelp label="고정 증거">조사에 저장한 이벤트의 사본입니다. 각 기록을 열면 고정한 시각과 무결성 확인용 해시를 볼 수 있습니다.</HuntHelp>
+              </h4>
               {evidence.map((item) => (
                 <details key={String(item.id)}>
                   <summary>
@@ -1861,6 +1944,13 @@ export function HuntWorkbench({
             </details>
           </section>
         </div>
+      )}
+
+      {tab === "investigations" && (
+        <details className="data-panel hw-case-search">
+          <summary>검색 조건</summary>
+          {searchPanel}
+        </details>
       )}
 
       {tab === "operations" && (

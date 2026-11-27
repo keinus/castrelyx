@@ -1,17 +1,18 @@
-import { Globe2, Laptop, Maximize2, Minus, Monitor, Network, Plus, Radio, Router, Server, Shield, X } from 'lucide-react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import { Cable, Globe2, Laptop, Monitor, Network, Radio, Router, Server, Shield, X } from 'lucide-react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { layoutLogicalNodes, logicalLayoutKey, placeLogicalLabel, type Point } from '../lib/logicalLayout';
 import { formatBytes, trafficDiameter, type NodeTraffic } from '../lib/logicalTraffic';
 import { edgeCountLabel, linkAccessLabel, nodeAccessLabel, type LogicalLink, type LogicalNode, type LogicalSource } from '../lib/logicalTopology';
+import { relationLabels, type StructureRelation } from '../lib/logicalStructure';
+import { TopologyCanvas, type CanvasScene } from './TopologyCanvas';
 
 const assetIcons = { LINUX_SERVER: Server, WINDOWS_SERVER: Server, WINDOWS_HOST: Monitor, ROUTER: Router, FIREWALL: Shield, NETWORK_DEVICE: Network };
-const minZoom = .1;
-const maxZoom = 2.25;
-const zoomStep = 1.23;
-
-type ZoomAnchor = { point: Point; x: number; y: number };
-type Drag = { id: number; x: number; y: number; left: number; top: number; moved: boolean };
+const margin = { x: 96, y: 132 };
+type GraphData = {
+  nodes: LogicalNode[]; links: LogicalLink[]; relations: StructureRelation[]; traffic: ReadonlyMap<string, NodeTraffic>; source: LogicalSource;
+  activeEdge?: string; activeNode?: string; onEdge: (id: string, control: Element) => void; onNode: (id: string, control: Element) => void;
+};
 
 function linkGeometry(a: Point, b: Point, loop: boolean, diameter: number) {
   if (loop) {
@@ -30,250 +31,135 @@ function linkGeometry(a: Point, b: Point, loop: boolean, diameter: number) {
   };
 }
 
-function initialZoom() {
-  return window.matchMedia?.('(max-width: 740px)').matches ? .8 : .92;
+export function LogicalNetworkGraph({ heading, overlayControl, query, includeGroups, storageKey, onReset, ...graph }: GraphData & {
+  heading: ReactNode; overlayControl: ReactNode; query: string; includeGroups: boolean; storageKey: string; onReset: () => void;
+}) {
+  const key = useMemo(() => logicalLayoutKey(graph.nodes, graph.links, graph.relations), [graph.nodes, graph.links, graph.relations]);
+  const layout = useMemo(() => layoutLogicalNodes(key), [key]);
+  const [numbers, setNumbers] = useState<boolean | null>(null);
+  const showNumbers = graph.links.length > 0 && (numbers ?? (graph.links.length <= 12 && graph.nodes.length <= 12));
+  const selection = graph.activeEdge ?? graph.activeNode;
+  const match = query && graph.nodes.find(node => [node.label, node.address, node.subtitle].some(s => s?.toLowerCase().includes(query)));
+  return <TopologyCanvas key={storageKey} automatic={layout.positions} hub={match ? match.id : layout.hub} margin={margin}
+    readableZoom={graph.relations.length && graph.nodes.length <= 14 ? .53 : .75}
+    storageKey={storageKey} frameKey={JSON.stringify([query, includeGroups])}
+    label="통신 그래프 배치 영역" heading={heading} selection={selection} onClear={selection ? onReset : undefined}
+    actions={<>
+      {overlayControl}
+      {graph.links.length > 0 && <label className="logical-number-toggle" title="끄면 선택한 장비와 연결의 수치만 표시합니다."><input type="checkbox" aria-label="통신 수치 표시" checked={showNumbers}
+        onChange={event => setNumbers(event.target.checked)} /><span><span className="logical-wide-label">통신 </span>수치 표시</span></label>}
+      {selection && <Button type="button" variant="ghost" size="sm" aria-label="강조 해제" title="강조 해제" onClick={onReset}>
+        <X /><span className="topology-control-caption">강조 해제</span></Button>}
+    </>}>
+    {scene => <LogicalScene {...graph} {...scene} showNumbers={showNumbers} />}
+  </TopologyCanvas>;
 }
 
-export function LogicalNetworkGraph({ heading, nodes, links, traffic, source, activeEdge, activeNode, onEdge, onNode, onReset }: {
-  heading: ReactNode; nodes: LogicalNode[]; links: LogicalLink[]; traffic: ReadonlyMap<string, NodeTraffic>; source: LogicalSource;
-  activeEdge?: string; activeNode?: string; onEdge: (id: string, control: Element) => void;
-  onNode: (id: string, control: Element) => void; onReset: () => void;
-}) {
-  const viewport = useRef<HTMLDivElement>(null);
-  const scrollSize = useRef<HTMLDivElement>(null);
+function LogicalScene({ nodes, links, relations, traffic, source, activeEdge, activeNode, onEdge, onNode,
+  positions, bounds, moving, textScale, showNumbers }: GraphData & CanvasScene & { showNumbers: boolean }) {
   const linkButtons = useRef(new Map<string, HTMLButtonElement>());
-  const zoomAnchor = useRef<ZoomAnchor | null>(null);
-  const drag = useRef<Drag | null>(null);
-  const [zoom, setZoom] = useState(initialZoom);
-  const [panning, setPanning] = useState(false);
-  const key = logicalLayoutKey(nodes, links);
-  const layout = useMemo(() => layoutLogicalNodes(key), [key]);
-  const diameters = useMemo(() => new Map(nodes.map(node => [node.id, trafficDiameter(traffic.get(node.id))])), [nodes, traffic]);
+  const diameters = useMemo(() => new Map(nodes.map(node => [node.id, node.kind === 'subnet' ? 146 : trafficDiameter(traffic.get(node.id))])), [nodes, traffic]);
+  const sortedLinks = useMemo(() => [...links].sort((a, b) => a.id.localeCompare(b.id)), [links]);
   const geometry = useMemo(() => {
-    const occupied = [...layout.positions].map(([id, point]) => {
+    const occupied = [...positions].map(([id, point]) => {
       const diameter = diameters.get(id)!;
-      return { ...point, y: point.y + 13, width: Math.max(diameter, 140), height: diameter + 26 };
+      const footer = showNumbers || id === activeNode ? 26 * textScale : 0;
+      return { ...point, y: point.y + footer / 2, width: Math.max(diameter, footer ? 146 * textScale : 0), height: diameter + footer };
     });
-    // Place badges in a stable order so recurring snapshots do not reshuffle them based on counts.
-    const sorted = [...links].sort((a, b) => a.id.localeCompare(b.id));
-    return sorted.map(link => {
-      const loop = link.a.id === link.b.id;
-      const { path, candidates } = linkGeometry(layout.positions.get(link.a.id)!, layout.positions.get(link.b.id)!, loop, diameters.get(link.a.id)!);
+    return sortedLinks.map(link => {
+      const { path, candidates } = linkGeometry(positions.get(link.a.id)!, positions.get(link.b.id)!, link.a.id === link.b.id, diameters.get(link.a.id)!);
       const counts = link.directions.map(direction => edgeCountLabel(direction, source));
-      const label = placeLogicalLabel(candidates, {
-        width: Math.max(...counts.map(count => count.length * 6), 28) + 42,
-        height: 13 * counts.length + 12
-      }, occupied, layout);
-      return { link, path, counts, label };
+      const active = link.id === activeEdge || link.a.id === activeNode || link.b.id === activeNode;
+      const label = (showNumbers || active) && !moving ? placeLogicalLabel(candidates, {
+        width: (Math.max(...counts.map(count => count.length * 7), 28) + 42) * textScale, height: (15 * counts.length + 12) * textScale
+      }, occupied, bounds) : { ...candidates[0], anchor: candidates[0] };
+      return { link, path, counts, label, active };
     });
-  }, [diameters, layout, links, source]);
+  }, [positions, bounds, sortedLinks, diameters, source, activeEdge, activeNode, showNumbers, moving, textScale]);
 
   const focusActive = Boolean(activeNode || activeEdge);
   const selectedLink = links.find(link => link.id === activeEdge);
   const neighbors = new Set<string>();
-  const highlightedLinks = new Set<string>();
-  for (const { id, a, b } of links) {
-    if (id === activeEdge || a.id === activeNode || b.id === activeNode) {
-      highlightedLinks.add(id);
-      neighbors.add(a.id);
-      neighbors.add(b.id);
-    }
+  const selectedRelation = relations.find(r => r.id === activeEdge);
+  for (const r of relations) if (r.id === activeEdge || r.a.id === activeNode || r.b.id === activeNode) {
+    neighbors.add(r.a.id);
+    neighbors.add(r.b.id);
+  }
+  for (const { active, link } of geometry) {
+    if (active) { neighbors.add(link.a.id); neighbors.add(link.b.id); }
   }
 
-  const positionViewport = useCallback((anchor: ZoomAnchor, scale: number) => {
-    const view = viewport.current;
-    const area = scrollSize.current;
-    if (!view || !area) return;
-    view.scrollLeft = area.offsetLeft + anchor.point.x * scale - anchor.x;
-    view.scrollTop = area.offsetTop + anchor.point.y * scale - anchor.y;
-  }, []);
-
-  useLayoutEffect(() => {
-    const anchor = zoomAnchor.current;
-    if (!anchor) return;
-    zoomAnchor.current = null;
-    positionViewport(anchor, zoom);
-  }, [zoom, positionViewport]);
-
-  const firstLayout = useRef(true);
-  useLayoutEffect(() => {
-    if (!firstLayout.current) return;
-    firstLayout.current = false;
-    const view = viewport.current;
-    const hub = layout.hub && layout.positions.get(layout.hub);
-    if (view && hub) positionViewport({ point: hub, x: view.clientWidth / 2, y: view.clientHeight / 2 }, initialZoom());
-  }, [layout, positionViewport]);
-
-  useLayoutEffect(() => {
-    const view = viewport.current;
-    const area = scrollSize.current;
-    const point = activeNode ? layout.positions.get(activeNode) : geometry.find(item => item.link.id === activeEdge)?.label;
-    if (!view || !area || !point || !view.clientWidth) return;
-    const scale = area.clientWidth / layout.width;
-    const padding = Math.min(96 * scale, view.clientWidth / 4);
-    const x = area.offsetLeft + point.x * scale - view.scrollLeft;
-    const y = area.offsetTop + point.y * scale - view.scrollTop;
-    view.scrollLeft += x - Math.max(padding, Math.min(x, view.clientWidth - padding));
-    view.scrollTop += y - Math.max(padding, Math.min(y, view.clientHeight - padding));
-  }, [activeEdge, activeNode, geometry, layout]);
-
-  const zoomAt = useCallback((next: number, clientX?: number, clientY?: number) => {
-    const view = viewport.current;
-    const area = scrollSize.current;
-    const scale = Math.max(minZoom, Math.min(maxZoom, next));
-    if (!view || !area || zoom === scale) return;
-    const rect = view.getBoundingClientRect();
-    const x = clientX == null ? view.clientWidth / 2 : clientX - rect.left;
-    const y = clientY == null ? view.clientHeight / 2 : clientY - rect.top;
-    zoomAnchor.current = { x, y, point: { x: (view.scrollLeft + x - area.offsetLeft) / zoom, y: (view.scrollTop + y - area.offsetTop) / zoom } };
-    setZoom(scale);
-  }, [zoom]);
-
-  useEffect(() => {
-    const view = viewport.current;
-    if (!view) return;
-    function wheel(event: WheelEvent) {
-      if ((!event.ctrlKey && !event.metaKey) || !event.deltaY) return;
-      event.preventDefault();
-      zoomAt(zoom * (event.deltaY > 0 ? 1 / zoomStep : zoomStep), event.clientX, event.clientY);
-    }
-    view.addEventListener('wheel', wheel, { passive: false });
-    return () => view.removeEventListener('wheel', wheel);
-  }, [zoom, zoomAt]);
-
-  function fitGraph() {
-    const view = viewport.current;
-    if (!view?.clientWidth || !view.clientHeight) return;
-    const scale = Math.max(minZoom, Math.min(1, (view.clientWidth - 8) / layout.width, (view.clientHeight - 8) / layout.height));
-    const anchor = { point: { x: layout.width / 2, y: layout.height / 2 }, x: view.clientWidth / 2, y: view.clientHeight / 2 };
-    if (scale === zoom) positionViewport(anchor, scale);
-    else {
-      zoomAnchor.current = anchor;
-      setZoom(scale);
-    }
-  }
-
-  function startPan(event: PointerEvent<HTMLDivElement>) {
-    if (event.pointerType !== 'mouse' || event.button !== 0 || !(event.target instanceof Element)
-      || event.target.closest('button, .logical-link-hit')) return;
-    const view = event.currentTarget;
-    const bounds = view.getBoundingClientRect();
-    if (event.clientX - bounds.left >= view.clientWidth || event.clientY - bounds.top >= view.clientHeight) return;
-    drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY,
-      left: view.scrollLeft, top: view.scrollTop, moved: false };
-    view.setPointerCapture(event.pointerId);
-  }
-
-  function movePan(event: PointerEvent<HTMLDivElement>) {
-    const state = drag.current;
-    if (!state || state.id !== event.pointerId) return;
-    const dx = event.clientX - state.x;
-    const dy = event.clientY - state.y;
-    if (!state.moved && Math.hypot(dx, dy) < 4) return;
-    if (!state.moved) {
-      state.moved = true;
-      setPanning(true);
-    }
-    event.currentTarget.scrollLeft = state.left - dx;
-    event.currentTarget.scrollTop = state.top - dy;
-  }
-
-  function stopPan() {
-    if (!drag.current) return;
-    drag.current = null;
-    setPanning(false);
-  }
-
-  function finishPan(event: PointerEvent<HTMLDivElement>) {
-    const state = drag.current;
-    if (state?.id === event.pointerId && !state.moved && focusActive) onReset();
-    stopPan();
-  }
-
-  const percent = Math.round(zoom * 100);
-  return <>
-    <header className="logical-graph-toolbar">
-      {heading}
-      <div className="logical-graph-actions" role="group" aria-label="그래프 확대 및 축소">
-        <Button type="button" variant="outline" size="icon" aria-label="축소" disabled={zoom <= minZoom} onClick={() => zoomAt(zoom / zoomStep)}><Minus /></Button>
-        <Button type="button" variant="ghost" className="logical-scale" aria-label={'현재 ' + percent + '%, 100% 보기'} title="100% 보기" onClick={() => zoomAt(1)}>{percent}%</Button>
-        <Button type="button" variant="outline" size="icon" aria-label="확대" disabled={zoom >= maxZoom} onClick={() => zoomAt(zoom * zoomStep)}><Plus /></Button>
-        <Button type="button" variant="outline" size="sm" aria-label="전체 맞춤" onClick={fitGraph}><Maximize2 /> 전체 맞춤</Button>
-        {focusActive && <Button type="button" variant="ghost" size="sm" onClick={onReset}><X /> 강조 해제</Button>}
-      </div>
-    </header>
-    <div ref={viewport} className={'logical-graph-viewport' + (panning ? ' is-panning' : '')} role="region"
-      aria-label="스크롤 가능한 네트워크 그래프" tabIndex={0}
-      onPointerDown={startPan} onPointerMove={movePan} onPointerUp={finishPan} onPointerCancel={stopPan} onLostPointerCapture={stopPan}
-      onKeyDown={event => {
-        if (event.key === 'Escape' && focusActive) onReset();
-        if (event.target !== event.currentTarget || !['+', '=', '-'].includes(event.key)) return;
-        event.preventDefault();
-        zoomAt(zoom * (event.key === '-' ? 1 / zoomStep : zoomStep));
-      }}>
-      <div className="logical-scroll-size" ref={scrollSize} style={{ width: layout.width * zoom, height: layout.height * zoom }}>
-        <div className="logical-graph-scene" style={{ width: layout.width, height: layout.height, transform: 'scale(' + zoom + ')' }}>
-          <svg className="logical-link-layer" width={layout.width} height={layout.height} aria-hidden="true">
-            {geometry.map(({ link, path, label }) => {
-              const state = highlightedLinks.has(link.id) ? 'active' : focusActive ? 'muted' : 'normal';
-              return <g key={link.id} className={'logical-link is-' + state}>
-                <path className="logical-link-line" d={path} vectorEffect="non-scaling-stroke" />
-                <path className="logical-link-hit" d={path} onClick={() => {
-                  const button = linkButtons.current.get(link.id);
-                  if (button) onEdge(link.id, button);
-                }} />
-                {(label.x !== label.anchor.x || label.y !== label.anchor.y) && <line className="logical-label-guide"
-                  x1={label.anchor.x} y1={label.anchor.y} x2={label.x} y2={label.y} />}
-              </g>;
-            })}
-          </svg>
-          {geometry.map(({ link, counts, label }) => {
-            const state = highlightedLinks.has(link.id) ? 'active' : focusActive ? 'muted' : 'normal';
-            return <button key={link.id} type="button" className={'logical-edge is-' + state}
-              style={{ left: label.x, top: label.y }} aria-pressed={link.id === activeEdge}
-              ref={control => {
-                if (control) linkButtons.current.set(link.id, control);
-                else linkButtons.current.delete(link.id);
-              }}
-              aria-label={linkAccessLabel(link, source)} title={linkAccessLabel(link, source)} onClick={event => onEdge(link.id, event.currentTarget)}>
-              {counts.map((count, index) => {
-                const { id, from, to } = link.directions[index];
-                const direction = from.id === to.id ? '내부' : from.id === activeNode ? '발신' : '수신';
-                return <span key={id}>
-                  {activeNode && state === 'active' && <small>{direction}</small>}{count}
-                </span>;
-              })}
-            </button>;
-          })}
-          {nodes.map(node => {
-            const type = node.asset?.assetType as keyof typeof assetIcons | undefined;
-            const Icon = node.kind === 'external' ? Globe2 : node.kind === 'group' ? Radio : node.kind === 'wan' ? Router
-              : type ? assetIcons[type] ?? Laptop : Laptop;
-            const point = layout.positions.get(node.id)!;
-            const summary = traffic.get(node.id);
-            const diameter = diameters.get(node.id)!;
-            const label = node.address || node.label;
-            const ipv6 = node.address?.includes(':');
-            const fontSize = Math.min(15, diameter * .88 / (Math.max(7, ipv6 ? 13 : label.length) * .61));
-            const selected = node.id === activeNode || node.id === selectedLink?.a.id || node.id === selectedLink?.b.id;
-            const state = selected ? ' is-highlighted' : neighbors.has(node.id) ? ' is-neighbor' : focusActive ? ' is-muted' : '';
-            const totals = 'TX ' + formatBytes(summary?.tx) + ' · RX ' + formatBytes(summary?.rx);
-            const description = nodeAccessLabel(node);
-            return <button key={node.id} type="button" className={'logical-node is-' + node.kind + (type === 'ROUTER' || type === 'FIREWALL' ? ' is-gateway' : '') + state}
-              style={{ left: point.x, top: point.y, width: diameter, height: diameter }}
-              aria-label={description} aria-pressed={node.id === activeNode} title={description + (source === 'asus' ? '' : ' · ' + totals)}
-              onClick={event => onNode(node.id, event.currentTarget)}>
-              <Icon size={16} strokeWidth={1.8} aria-hidden="true" />
-              <strong className={'logical-node-address' + (node.address ? ' is-ip' : '')} style={{ fontSize }}>
-                {ipv6 ? label.split(/(?<=:)(?!:)/).map((part, index) => <span key={index}>{index > 0 && <wbr />}{part}</span>) : label}
-              </strong>
-              {source !== 'asus' && <span className="logical-node-traffic">
-                <span>TX <b>{formatBytes(summary?.tx)}</b></span><span>RX <b>{formatBytes(summary?.rx)}</b></span>
-              </span>}
-            </button>;
-          })}
-        </div>
-      </div>
-    </div>
-  </>;
+  return <div className={'logical-drawing' + (showNumbers ? '' : ' hide-numbers')}>
+    {relations.length > 0 && <svg className="topology-wires logical-structure-layer" width="1" height="1" role="group" aria-label="망 구조 관계">
+      {relations.map(r => {
+        const a = positions.get(r.a.id)!, b = positions.get(r.b.id)!;
+        const path = 'M ' + a.x + ' ' + a.y + ' L ' + b.x + ' ' + b.y;
+        const active = r.id === activeEdge || r.a.id === activeNode || r.b.id === activeNode;
+        const label = [relationLabels[r.kind], r.a.label, r.b.label].join(' · ');
+        return <g key={r.id} className={'structure-wire is-' + r.kind + (active ? ' is-active' : focusActive ? ' is-muted' : '')}>
+          <path className="structure-line" d={path} vectorEffect="non-scaling-stroke" />
+          {['nextHop', 'hostRoute', 'routed'].includes(r.kind) && <path className="structure-arrow" d="M -6 -4 L 0 0 L -6 4"
+            transform={'translate(' + (a.x + (b.x - a.x) * .55) + ' ' + (a.y + (b.y - a.y) * .55) + ') rotate(' + Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI + ')'}
+            vectorEffect="non-scaling-stroke" />}
+          <path className="logical-link-hit" d={path} data-topology-link="" role="button" tabIndex={0} aria-label={label}
+            aria-pressed={r.id === activeEdge} vectorEffect="non-scaling-stroke" onClick={event => onEdge(r.id, event.currentTarget)}
+            onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onEdge(r.id, event.currentTarget); }
+            }}><title>{label}</title></path>
+        </g>;
+      })}
+    </svg>}
+    <svg className="topology-wires logical-link-layer" width="1" height="1" aria-hidden="true">
+      {geometry.map(({ link, path, label, active }) => <g key={link.id} className={'logical-link is-' + (active ? 'active' : focusActive ? 'muted' : 'normal')}>
+        <path className="logical-link-line" d={path} vectorEffect="non-scaling-stroke" />
+        <path className="logical-link-hit" data-topology-link="" d={path} onClick={() => {
+          const button = linkButtons.current.get(link.id);
+          if (button) onEdge(link.id, button);
+        }} />
+        {(label.x !== label.anchor.x || label.y !== label.anchor.y) && <line className="logical-label-guide"
+          x1={label.anchor.x} y1={label.anchor.y} x2={label.x} y2={label.y} />}
+      </g>)}
+    </svg>
+    {geometry.map(({ link, counts, label, active }) => <button key={link.id} type="button"
+      className={'logical-edge is-' + (active ? 'active' : focusActive ? 'muted' : 'normal')}
+      style={{ left: label.x, top: label.y }} aria-pressed={link.id === activeEdge} data-topology-selected={link.id === activeEdge}
+      ref={control => {
+        if (control) linkButtons.current.set(link.id, control);
+        else linkButtons.current.delete(link.id);
+      }}
+      aria-label={linkAccessLabel(link, source)} title={linkAccessLabel(link, source)} onClick={event => onEdge(link.id, event.currentTarget)}>
+      {counts.map((count, index) => {
+        const { id, from, to } = link.directions[index];
+        const direction = from.id === to.id ? '내부' : from.id === activeNode ? '발신' : '수신';
+        return <span key={id}>{activeNode && active && <small>{direction}</small>}{count}</span>;
+      })}
+    </button>)}
+    {nodes.map(node => {
+      const type = node.asset?.assetType as keyof typeof assetIcons | undefined;
+      const Icon = node.kind === 'external' ? Globe2 : node.kind === 'group' ? Radio : node.kind === 'subnet' ? Network
+        : node.kind === 'interface' ? Cable : ['wan', 'router', 'gateway'].includes(node.kind) ? Router
+        : type ? assetIcons[type] ?? Laptop : Laptop;
+      const point = positions.get(node.id)!;
+      const summary = traffic.get(node.id);
+      const diameter = diameters.get(node.id)!;
+      const selected = node.id === activeNode || node.id === selectedLink?.a.id || node.id === selectedLink?.b.id
+        || node.id === selectedRelation?.a.id || node.id === selectedRelation?.b.id;
+      const state = selected ? ' is-highlighted' : neighbors.has(node.id) ? ' is-neighbor' : focusActive ? ' is-muted' : '';
+      const description = nodeAccessLabel(node);
+      const totals = 'TX ' + formatBytes(summary?.tx) + ' · RX ' + formatBytes(summary?.rx);
+      return <button key={node.id} type="button" data-topology-node={node.id} data-topology-selected={!activeEdge && node.id === activeNode}
+        className={'logical-node is-' + node.kind + (type === 'ROUTER' || type === 'FIREWALL' ? ' is-gateway' : '') + state}
+        style={{ left: point.x, top: point.y, width: diameter, height: node.kind === 'subnet' ? 72 : diameter }}
+        aria-label={description} aria-pressed={node.id === activeNode} title={description + (links.length && summary && source !== 'asus' ? ' · ' + totals : '')}
+        onClick={event => onNode(node.id, event.currentTarget)}>
+        <Icon size={18} strokeWidth={1.8} aria-hidden="true" />
+        <strong className="logical-node-name">{node.label}</strong>
+        {node.address && node.address !== node.label && <span className="logical-node-address">{node.address}</span>}
+        {node.subtitle && <span className="logical-node-address" title={node.subtitle}>{node.subtitle}</span>}
+        {source !== 'asus' && links.length > 0 && (summary || node.kind === 'device' && neighbors.has(node.id)) && <span className="logical-node-traffic">
+          <span>TX <b>{formatBytes(summary?.tx)}</b></span><span>RX <b>{formatBytes(summary?.rx)}</b></span>
+        </span>}
+      </button>;
+    })}
+  </div>;
 }

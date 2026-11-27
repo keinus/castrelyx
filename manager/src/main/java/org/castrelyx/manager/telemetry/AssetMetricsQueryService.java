@@ -13,6 +13,7 @@ import org.castrelyx.manager.asset.Asset;
 import org.castrelyx.manager.asset.AssetService;
 import org.castrelyx.manager.telemetry.ClickHouseClient.DiskIo;
 import org.castrelyx.manager.telemetry.ClickHouseClient.MetricSample;
+import org.castrelyx.manager.telemetry.ClickHouseClient.ServiceState;
 import org.castrelyx.manager.telemetry.TrafficQueryService.InterfaceTraffic;
 import org.springframework.stereotype.Service;
 
@@ -41,6 +42,9 @@ public class AssetMetricsQueryService {
       builder(builders, row.assetUid()).diskIos.add(row);
     }
     applyAgentContext(builders, clickHouseClient.queryAgentDashboard(null));
+    for (ServiceState failure : clickHouseClient.queryServiceStates(null, true)) {
+      builder(builders, failure.assetUid()).failedServices.add(failure);
+    }
     applySyslogObservations(builders, null);
     List<Map<String, Object>> rows = builders.values().stream()
         .map(AssetMetricBuilder::toOverviewRow)
@@ -67,6 +71,7 @@ public class AssetMetricsQueryService {
       selected.diskIos.add(row);
     }
     applyAgentContext(builders, clickHouseClient.queryAgentDashboard(assetUid));
+    selected.failedServices.addAll(clickHouseClient.queryServiceStates(assetUid, true));
     applySyslogObservations(builders, assetUid);
 
     List<MetricSample> seriesSamples = clickHouseClient.queryMetricSeriesSamples(range, bucket, assetUid);
@@ -519,6 +524,7 @@ public class AssetMetricsQueryService {
     private final List<DiskIo> diskIos = new ArrayList<>();
     private final List<Map<String, Object>> sockets = new ArrayList<>();
     private final List<Map<String, Object>> services = new ArrayList<>();
+    private final List<ServiceState> failedServices = new ArrayList<>();
     private final List<Map<String, Object>> firewalls = new ArrayList<>();
     private final List<Map<String, Object>> interfaceStates = new ArrayList<>();
     private final List<Map<String, Object>> processes = new ArrayList<>();
@@ -644,7 +650,7 @@ public class AssetMetricsQueryService {
       sources.put("syslog", syslogSeen);
       sources.put("traffic", !interfaces.isEmpty());
       sources.put("diskIo", !diskIos.isEmpty());
-      sources.put("security", !sockets.isEmpty() || !services.isEmpty() || !firewalls.isEmpty() || !interfaceStates.isEmpty()
+      sources.put("security", !sockets.isEmpty() || !services.isEmpty() || !failedServices.isEmpty() || !firewalls.isEmpty() || !interfaceStates.isEmpty()
           || !events.isEmpty());
       sources.put("observed", Boolean.TRUE.equals(sources.get("agent")) || Boolean.TRUE.equals(sources.get("traffic"))
           || Boolean.TRUE.equals(sources.get("diskIo")) || Boolean.TRUE.equals(sources.get("security"))
@@ -655,7 +661,7 @@ public class AssetMetricsQueryService {
     private Map<String, Object> securityRow() {
       Map<String, Object> security = new LinkedHashMap<>();
       security.put("openPorts", sockets.stream().filter(AssetMetricsQueryService::isListeningSocket).count());
-      security.put("failedServices", services.stream().filter(AssetMetricsQueryService::isProblemService).count());
+      security.put("failedServices", (long) failedServices.size());
       security.put("firewallDisabled", firewalls.stream().filter(AssetMetricsQueryService::isFirewallDisabled).count());
       security.put("interfacesDown", interfaceStates.stream().filter(AssetMetricsQueryService::isInterfaceDown).count());
       security.put("securityEvents", events.size());
@@ -680,13 +686,11 @@ public class AssetMetricsQueryService {
       if (interfaceErrors >= MINIMUM_SIGNAL_COUNT) {
         reasons.add(countReason("interface_error", "인터페이스 오류", "warning", interfaceErrors, " errors"));
       }
-      List<Map<String, Object>> failedServices = services.stream().filter(AssetMetricsQueryService::isProblemService).toList();
-      if (failedServices.size() >= MINIMUM_SIGNAL_COUNT) {
-        Map<String, Object> serviceReason = countReason("failed_service", "서비스 이상", "critical", failedServices.size(), " failed");
-        serviceReason.put("observations", failedServices.stream()
-            .map(AssetMetricsQueryService::serviceObservation)
-            .filter(observation -> !observation.isEmpty())
-            .toList());
+      if (!failedServices.isEmpty()) {
+        Map<String, Object> serviceReason = reason("failed_service", "서비스 실패", "warning",
+            "에이전트가 이 서비스의 마지막 상태를 실패(failed) 또는 오류(error)로 보고했습니다.",
+            evidence((long) failedServices.size(), MINIMUM_SIGNAL_COUNT, "gte", "count"));
+        serviceReason.put("observations", failedServices.stream().map(AssetMetricsQueryService::serviceObservation).toList());
         reasons.add(serviceReason);
       }
       long firewallDisabled = firewalls.stream().filter(AssetMetricsQueryService::isFirewallDisabled).count();
@@ -881,20 +885,13 @@ public class AssetMetricsQueryService {
     return "listening".equalsIgnoreCase(direction) || "listen".equalsIgnoreCase(state);
   }
 
-  private static boolean isProblemService(Map<String, Object> row) {
-    String status = firstText(row.get("status"));
-    return "failed".equalsIgnoreCase(status) || "error".equalsIgnoreCase(status);
-  }
-
-  private static Map<String, String> serviceObservation(Map<String, Object> service) {
+  private static Map<String, String> serviceObservation(ServiceState service) {
     Map<String, String> observation = new LinkedHashMap<>();
-    String name = firstText(service.get("name"), service.get("displayName"));
-    if (name != null) {
-      observation.put("name", name);
-    }
-    Instant observedAt = parseInstant(firstText(service.get("observedAt"), service.get("observed_at")));
-    if (observedAt != null) {
-      observation.put("observedAt", observedAt.toString());
+    observation.put("name", service.name());
+    observation.put("status", service.status());
+    observation.put("observedAt", service.observedAt().toString());
+    if (service.displayName() != null) {
+      observation.put("displayName", service.displayName());
     }
     return observation;
   }

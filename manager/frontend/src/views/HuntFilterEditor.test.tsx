@@ -34,7 +34,7 @@ describe("boolean filter editor", () => {
     const view = render(
       <HuntFilterEditor value={hundred} fields={fields} onChange={onChange} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "최상위 조건 추가" }));
+    fireEvent.click(screen.getByText("최상위 조건 추가", { selector: "button" }));
     expect(screen.getByRole("alert")).toHaveTextContent(/100개 노드/);
     expect(onChange).not.toHaveBeenCalled();
     view.rerender(

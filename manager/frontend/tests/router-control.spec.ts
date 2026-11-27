@@ -102,10 +102,10 @@ for (const undo of [false, true]) test(`typed routing preserves unrelated policy
   await page.getByRole('button', { name: '규칙 추가', exact: true }).click();
   await page.getByLabel('IP 프로토콜', { exact: true }).selectOption('icmp');
   await page.getByRole('tab', { name: '라우팅·NAT', exact: true }).click();
-  await page.getByLabel('IPv4 라우팅', { exact: true }).selectOption('true');
+  await page.getByLabel('라우팅 활성화', { exact: true }).selectOption('true');
   await page.getByLabel('라우팅 ACL 프로필').selectOption({ index: 1 });
   await page.getByRole('button', { name: 'VLAN 인터페이스 추가' }).click();
-  await page.getByLabel('IPv4 주소 / 프리픽스', { exact: true }).fill('10.10.0.1/24');
+  await page.getByLabel('IPv4 또는 IPv6 주소 / 프리픽스', { exact: true }).fill('10.10.0.1/24');
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(undo ? 390 : 1440);
   if (process.env.ROUTER_QA_SCREENSHOT_DIR) {
     await mkdir(process.env.ROUTER_QA_SCREENSHOT_DIR, { recursive: true });

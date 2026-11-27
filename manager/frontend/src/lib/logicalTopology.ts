@@ -1,5 +1,6 @@
 import type { Asset } from './types';
-import type { NetworkTopology } from './networkTopology';
+import { addressKey, ipv4 } from './ipPrefix';
+import type { LogicalStructure } from './logicalStructure';
 
 export type LogicalSource = 'combined' | 'zeek' | 'asus';
 
@@ -42,8 +43,10 @@ export type LogicalNode = {
   id: string;
   label: string;
   address?: string;
+  mac?: string;
   asset?: Asset;
-  kind: 'device' | 'external' | 'group' | 'wan';
+  subtitle?: string;
+  kind: 'device' | 'external' | 'group' | 'wan' | 'router' | 'subnet' | 'interface' | 'gateway';
 };
 
 export type LogicalEdge = {
@@ -86,61 +89,19 @@ export function linkAccessLabel(link: LogicalLink, source: LogicalSource) {
 }
 
 export function nodeAccessLabel(node: LogicalNode) {
-  const kind = node.kind === 'device' || node.kind === 'wan' ? '장비' : '그룹';
-  return `${kind} ${node.label}${node.address && node.address !== node.label ? ` ${node.address}` : ''}`;
-}
-
-function addressKey(address: string) {
-  address = address.trim();
-  if (!address.includes(':')) return address;
-  try {
-    const canonical = new URL(`http://[${address}]/`).hostname.slice(1, -1);
-    const mapped = /^::ffff:([\da-f]{1,4}):([\da-f]{1,4})$/.exec(canonical);
-    if (!mapped) return canonical;
-    return mapped.slice(1).flatMap(value => {
-      const part = parseInt(value, 16);
-      return [part >> 8, part & 255];
-    }).join('.');
-  } catch {
-    return address.toLowerCase();
-  }
-}
-
-function ipv4(address: string) {
-  const parts = address.split('.');
-  if (parts.length !== 4 || parts.some(part => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return undefined;
-  return parts.reduce((value, part) => value * 256 + Number(part), 0);
+  const kind = { device: '장비', wan: '장비', router: '장비', external: '그룹', group: '그룹',
+    subnet: '대역', interface: '인터페이스', gateway: '다음 홉' }[node.kind];
+  return [kind, node.label, node.address !== node.label && node.address, node.subtitle].filter(Boolean).join(' ');
 }
 
 function loopbackAddress(address: string) {
   return address.startsWith('127.') || address === '::1';
 }
 
-function localAddress(address: string) {
-  return loopbackAddress(address) || /^(?:10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|f[cd][\da-f]{2}:|fe[89ab][\da-f]:)/i.test(address);
-}
-
-function groupAddress(address: string, broadcasts: Set<number>) {
+function groupAddress(address: string) {
   const value = ipv4(address);
   return address === '255.255.255.255' || /^ff[\da-f]{2}:/i.test(address)
-    || (value != null && (value >= 0xe0000000 && value < 0xf0000000 || broadcasts.has(value)));
-}
-
-export function logicalBroadcasts(subnets: string[], broadcasts: string[]) {
-  const result = new Set<number>();
-  for (const broadcast of broadcasts) {
-    const value = ipv4(broadcast.split('/')[0]);
-    if (value != null) result.add(value);
-  }
-  for (const subnet of subnets) {
-    const [network, prefix] = subnet.split('/');
-    const address = ipv4(network);
-    const bits = Number(prefix);
-    if (address == null || !Number.isInteger(bits) || bits < 1 || bits > 30) continue;
-    const size = 2 ** (32 - bits);
-    result.add(Math.floor(address / size) * size + size - 1);
-  }
-  return result;
+    || (value != null && value >= 0xe0000000 && value < 0xf0000000);
 }
 
 export function communicationBytes(record: Communication) {
@@ -148,55 +109,7 @@ export function communicationBytes(record: Communication) {
   return record.bytesOut == null && record.bytesBack == null ? null : (record.bytesOut ?? 0) + (record.bytesBack ?? 0);
 }
 
-function inventoryByAddress(inventory: NetworkTopology | null | undefined, assets: ReadonlyMap<string, Asset | null>, untilMs: number) {
-  const byAddress = new Map<string, string | null>();
-  const devices = new Map<string, { addresses: Set<string>; label?: string; address?: string; seen: number }>();
-  const earliest = untilMs - 600_000;
-  for (const { sections } of inventory?.routers ?? []) {
-    const dhcpAt = Date.parse(sections.dhcp?.observedAt ?? '');
-    const wirelessAt = Date.parse(sections.wireless?.observedAt ?? '');
-    const leases = dhcpAt >= earliest ? sections.dhcp!.data.leases.filter(lease => !lease.expiresAt || Date.parse(lease.expiresAt) >= untilMs) : [];
-    const stations = wirelessAt >= earliest ? sections.wireless!.data.stations : [];
-    for (const { mac, address, hostname, seen } of [
-      ...leases.map(lease => ({ ...lease, seen: dhcpAt })),
-      ...stations.map(station => ({ ...station, seen: wirelessAt }))
-    ]) {
-      const id = mac.trim().toLowerCase();
-      if (!/^(?:[a-f\d]{2}:){5}[a-f\d]{2}$/.test(id) || id === '00:00:00:00:00:00' || !address?.trim()) continue;
-      const ip = addressKey(address);
-      const previous = byAddress.get(ip);
-      byAddress.set(ip, previous === undefined || previous === id ? id : null);
-      const device = devices.get(id) ?? { addresses: new Set<string>(), seen: 0 };
-      device.addresses.add(ip);
-      if (seen >= device.seen) {
-        if (hostname?.trim() && hostname.trim() !== '*') device.label = hostname.trim();
-        if (!device.address || !ip.includes(':') || device.address.includes(':')) device.address = ip;
-        device.seen = seen;
-      }
-      devices.set(id, device);
-    }
-  }
-  const nodes = new Map<string, LogicalNode>();
-  for (const [mac, device] of devices) {
-    const registered = new Map<string, Asset>();
-    for (const address of device.addresses) {
-      const asset = assets.get(address);
-      if (asset && byAddress.get(address) === mac) registered.set(asset.assetUid, asset);
-    }
-    if (registered.size > 1 || [...device.addresses].some(address => assets.get(address) === null)) continue;
-    const asset = registered.values().next().value;
-    const address = asset?.managementIp ?? device.address;
-    nodes.set(mac, { id: asset ? `asset:${asset.assetUid}` : `device-mac:${mac}`, label: asset?.name ?? device.label ?? address ?? mac,
-      address, asset, kind: 'device' });
-  }
-  return new Map([...byAddress].flatMap(([address, id]) => {
-    const node = id && nodes.get(id);
-    return node ? [[address, node] as const] : [];
-  }));
-}
-
-export function buildLogicalGraph(data: LogicalTopology, assets: Asset[], broadcasts: Set<number>,
-  wanInterfaces: ReadonlyMap<string, Set<string>>, query: string, includeGroups: boolean, inventory?: NetworkTopology | null) {
+export function buildLogicalGraph(data: LogicalTopology, assets: Asset[], query: string, includeGroups: boolean, structure: LogicalStructure) {
   const byAddress = new Map<string, Asset | null>();
   for (const asset of assets) {
     if (!asset.managementIp) continue;
@@ -204,12 +117,11 @@ export function buildLogicalGraph(data: LogicalTopology, assets: Asset[], broadc
     const previous = byAddress.get(address);
     byAddress.set(address, previous !== undefined && previous?.assetUid !== asset.assetUid ? null : asset);
   }
-  const observedDevices = inventoryByAddress(inventory, byAddress, data.untilMs);
-
   const external: LogicalNode = { id: 'external', label: '외부 네트워크', kind: 'external' };
   const group: LogicalNode = { id: 'group', label: '멀티캐스트·브로드캐스트', kind: 'group' };
   const nodesById = new Map<string, LogicalNode>();
   const localIps = new Set<string>();
+  const remoteIps = new Set<string>();
   const routerAddresses = new Map<string, Asset | null>();
   function identifyRouter(address: string, router: Asset) {
     const key = addressKey(address);
@@ -219,6 +131,8 @@ export function buildLogicalGraph(data: LogicalTopology, assets: Asset[], broadc
   for (const record of data.records) {
     if (record.sourceLocal === true) localIps.add(addressKey(record.sourceIp));
     if (record.destinationLocal === true) localIps.add(addressKey(record.destinationIp));
+    if (record.sourceLocal === false) remoteIps.add(addressKey(record.sourceIp));
+    if (record.destinationLocal === false) remoteIps.add(addressKey(record.destinationIp));
     if (record.captureSource !== 'connections' || !record.routerSource && !record.routerDestination) continue;
     const router = byAddress.get(addressKey(record.observer ?? ''));
     if (!router) continue;
@@ -226,41 +140,56 @@ export function buildLogicalGraph(data: LogicalTopology, assets: Asset[], broadc
     if (record.routerDestination && !loopbackAddress(addressKey(record.destinationIp))) identifyRouter(record.destinationIp, router);
   }
 
-  function endpoint(record: Communication, origin: boolean): LogicalNode {
+  function endpoint(record: Communication, origin: boolean, scope?: string): LogicalNode {
     const address = addressKey(origin ? record.sourceIp : record.destinationIp);
-    if (groupAddress(address, broadcasts)) return group;
-    const asset = byAddress.get(address) ?? routerAddresses.get(address) ?? undefined;
+    if (groupAddress(address) || structure.isBroadcast(address, scope)) return group;
+    const located = structure.resolve(address, scope);
+    const shared = scope ? structure.resolve(address).ambiguous : located.ambiguous;
+    const asset = located.ambiguous || shared ? undefined : byAddress.get(address) ?? routerAddresses.get(address) ?? undefined;
     if (record.captureSource === 'connections' && (loopbackAddress(address) || (origin ? record.routerSource : record.routerDestination))) {
-      const router = byAddress.get(addressKey(record.observer ?? '')) ?? undefined;
+      const observer = addressKey(record.observer ?? '');
+      const reporter = structure.observers.get(observer);
+      if (reporter) return reporter.node;
+      const router = byAddress.get(observer) ?? undefined;
       if (router) return { id: `asset:${router.assetUid}`, label: router.name, address: router.managementIp, asset: router, kind: 'device' };
     }
+    if (located.node) return located.node;
     if (asset) return { id: `asset:${asset.assetUid}`, label: asset.name, address: asset.managementIp ?? address, asset, kind: 'device' };
-    const observed = observedDevices.get(address);
-    if (observed) return observed;
-    if (localIps.has(address) || localAddress(address)) return { id: `device:${address}`, label: address, address, kind: 'device' };
     if (!origin && data.source === 'asus' && record.routerInput) {
       const observer = record.observer ?? '';
+      const reporter = structure.observers.get(addressKey(observer));
+      if (reporter) return reporter.node;
       const router = byAddress.get(addressKey(observer)) ?? undefined;
-      const isWan = wanInterfaces.get(observer)?.has(record.interface ?? '');
+      const isWan = structure.defaultInterfaces.get(observer)?.has(record.interface ?? '');
       return { id: router ? `asset:${router.assetUid}` : `wan:${observer || address}`,
         label: router?.name ?? (isWan ? 'ASUS WAN' : 'ASUS 방화벽 입력'), address: router?.managementIp ?? address,
         asset: router, kind: 'wan' };
     }
-    return external;
+    if (!located.candidates.length && !located.ambiguous && !localIps.has(address) && remoteIps.has(address)) return external;
+    return { id: scope && (located.ambiguous || shared) ? 'device:' + JSON.stringify([scope, address]) : 'device:' + address,
+      label: address, address, kind: 'device' };
   }
 
   const connections = new Map<string, Omit<LogicalEdge, 'protocols'>>();
+  const endpoints = new Map<string, { node: LogicalNode; address: string; router?: string }>();
   let groupRecords = 0;
   for (const record of data.records) {
-    const from = endpoint(record, true);
-    const to = endpoint(record, false);
+    const observer = addressKey(record.observer ?? '');
+    const scope = record.captureSource === 'connections' || data.source === 'asus'
+      ? structure.observers.get(observer)?.uid ?? byAddress.get(observer)?.assetUid : undefined;
+    const from = endpoint(record, true, scope);
+    const to = endpoint(record, false, scope);
     if (from.kind === 'group' || to.kind === 'group') {
       groupRecords++;
       if (!includeGroups) continue;
     }
-    if (query && ![from.label, to.label, record.sourceIp, record.destinationIp, record.originalDestinationIp, record.protocol,
+    if (query && ![from.label, to.label, from.mac, to.mac, record.sourceIp, record.destinationIp, record.originalDestinationIp, record.protocol,
       record.sourcePort?.toString(), record.destinationPort?.toString()].some(value => value?.toLowerCase().includes(query))) continue;
     const id = JSON.stringify([from.id, to.id]);
+    for (const [node, ip] of [[from, record.sourceIp], [to, record.destinationIp]] as const) {
+      const address = addressKey(ip);
+      endpoints.set(JSON.stringify([node.id, address, scope]), { node, address, router: scope });
+    }
     if (!nodesById.has(from.id)) nodesById.set(from.id, from);
     if (!nodesById.has(to.id)) nodesById.set(to.id, to);
     const edge = connections.get(id) ?? { id, from: nodesById.get(from.id)!, to: nodesById.get(to.id)!, records: [], bytes: null, zeekCount: 0, asusCount: 0 };
@@ -285,7 +214,7 @@ export function buildLogicalGraph(data: LogicalTopology, assets: Asset[], broadc
     links.set(id, link);
   }
   for (const link of links.values()) link.directions.sort((left, right) => Number(right.from.id === link.a.id) - Number(left.from.id === link.a.id));
-  return { nodes: [...nodesById.values()], edges, links: [...links.values()], groupRecords };
+  return { nodes: [...nodesById.values()], edges, links: [...links.values()], groupRecords, endpoints: [...endpoints.values()] };
 }
 
 export function endpointLabel(address: string, port: number | null | undefined, protocol: string) {

@@ -21,6 +21,7 @@ describe('AssetsView', () => {
     const fetchMock = mockFetch({
       '/api/metrics/assets?range=1h': { body: overview },
       '/api/metrics/assets/nas?range=1h&bucket=auto': { body: detail },
+      '/api/security/hunt/v2/priority-cases?assetUid=nas': { body: { status: 'NEEDS_CONFIGURATION', message: '활성 IP IOC를 등록하세요.', lastSuccessAt: null, lastAttemptAt: null, cases: [] } },
       '/api/assets/by-uid/nas/logs?range=1h&severity=ALL&family=ALL&query=&offset=0&limit=120': { body: { items: assetLogs, hasMore: false, nextOffset: assetLogs.length, storageAvailable: true, status: {} } },
       '/api/assets/by-uid/nas/logs?range=1h&severity=ALL&family=ALL&query=nomatch&offset=0&limit=120': { body: { items: [], hasMore: false, nextOffset: 0, storageAvailable: true, status: {} } }
     });
@@ -55,6 +56,10 @@ describe('AssetsView', () => {
     expect(await screen.findByRole('heading', { name: 'nas' })).toBeInTheDocument();
     expect(screen.getAllByText('CPU Usage').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Memory Usage').length).toBeGreaterThan(0);
+    activateTab('우선 조사');
+    expect(await screen.findByText('활성 IP IOC를 등록하세요.')).toBeVisible();
+    expect(fetchMock).not.toHaveBeenCalledWith('/api/security/hunt/v2/priority-cases', expect.anything());
+    activateTab('성능');
     expect(screen.queryByRole('tab', { name: 'I/O' })).not.toBeInTheDocument();
     expect(screen.queryByText('/')).not.toBeInTheDocument();
     expect(screen.queryByText('/data')).not.toBeInTheDocument();

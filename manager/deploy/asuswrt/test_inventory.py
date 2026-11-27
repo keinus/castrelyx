@@ -87,6 +87,26 @@ rate of last rx pkt: 6000 kbps
         self.assertNotEqual(rows[0]['event_id'], rows[1]['event_id'])
         self.assertEqual([x['event_id'] for x in rows], [x['event_id'] for x in again])
 
+    def test_wireless_enrichment_uses_only_complete_unambiguous_arp_on_the_routers_link(self):
+        arp = '''IP address       HW type     Flags       HW address            Mask     Device
+192.0.2.1        0x1         0x2         02:00:00:00:00:01     *        lan0
+192.0.2.17       0x1         0x2         02:00:00:00:00:17     *        lan0
+192.0.2.18       0x1         0x0         02:00:00:00:00:18     *        lan0
+192.0.2.19       0x1         0x2         02:00:00:00:00:19     *        other
+192.0.2.20       0x1         0x2         02:00:00:00:00:20     *        lan0
+192.0.2.21       0x1         0x2         02:00:00:00:00:20     *        lan0
+192.0.2.22       0x1         0x2         02:00:00:00:00:01     *        lan0'''
+        wireless = 'RADIO eth5\nSSID: "example"\n' + ''.join(
+            f'STATION 02:00:00:00:00:{suffix}\n-39\n' for suffix in ('17', '18', '19', '20', '01'))
+        leases = '1 02:00:00:00:00:17 192.0.2.40 expired-name *'
+        observed = datetime(2026, 11, 27, 8, 0, tzinfo=timezone.utc)
+        data = inventory_data({'wireless': (0, wireless), 'dhcp': (0, leases)},
+                              router='192.0.2.1', arp=arp, observed=observed)
+        stations = data['wireless']['stations']
+        self.assertEqual((stations[0]['address'], stations[0]['addressSource'], stations[0]['hostname']),
+                         ('192.0.2.17', 'arp', ''))
+        self.assertEqual([station['address'] for station in stations[1:]], ['', '', '', ''])
+
 
 if __name__ == '__main__':
     unittest.main()

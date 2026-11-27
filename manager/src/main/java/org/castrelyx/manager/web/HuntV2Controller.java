@@ -211,20 +211,7 @@ public class HuntV2Controller {
 
   @GetMapping("/coverage")
   public List<Map<String, Object>> coverage() {
-    var compiler = new HuntSql(storage.database(), Map.of(), storage.materialized());
-    Instant now = Instant.now();
-    var query =
-        new HuntQuery(now.minusSeconds(86400), now, null, "", "event_type", "count", 200, null);
-    return storage.read(
-        compiler.statement(
-            "SELECT source_type,source_id,event_type,count() AS count,min(observed_at) AS"
-                + " oldest,max(observed_at) AS newest,countIf(src_ip!='') AS"
-                + " addressFields,countIf(actor!='') AS accountFields,countIf(process_name!='') AS"
-                + " processFields FROM "
-                + compiler.source(query, now)
-                + " GROUP BY source_type,source_id,event_type ORDER BY count DESC LIMIT 200 FORMAT"
-                + " JSONEachRow"),
-        "hunt-" + UUID.randomUUID() + "-coverage");
+    return storage.coverage(Instant.now());
   }
 
   private void checkAdminResource(String kind, HuntWorkspace.Save input, AuthUser user) {

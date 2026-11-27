@@ -5,6 +5,7 @@ import {
   type HuntExceptionPage,
 } from "../lib/huntApi";
 import type { Role } from "../lib/types";
+import { HuntField } from "./HuntHelp";
 
 const states: Record<string, string> = {
   REQUESTED: "검토 대기",
@@ -116,17 +117,15 @@ export function HuntExceptionRequest({
             매핑에 묶입니다. 다른 관리자의 승인 후 조직에 공유됩니다. 최대
             30일이며, 승인 전에는 후보를 억제하지 않습니다.
           </p>
-          <label>
-            예외 제목
+          <HuntField label="예외 제목" help="검토자가 대상과 업무 목적을 알아볼 수 있는 짧은 이름을 적으세요.">
             <input
               value={title}
               maxLength={240}
               disabled={busy || !!created}
               onChange={(e) => setTitle(e.target.value)}
             />
-          </label>
-          <label>
-            요청 근거
+          </HuntField>
+          <HuntField label="요청 근거" help="이 후보를 승인된 정상 활동으로 판단한 근거를 기록하세요. 검토자가 요청에 연결된 후보와 함께 확인합니다.">
             <textarea
               value={reason}
               maxLength={4000}
@@ -134,10 +133,9 @@ export function HuntExceptionRequest({
               disabled={busy || !!created}
               onChange={(e) => setReason(e.target.value)}
             />
-          </label>
+          </HuntField>
           <div className="hw-exception-dates">
-            <label>
-              예외 시작
+            <HuntField label="예외 시작" help="예외의 적용 시간을 지정합니다. 실제 적용에는 관리자의 승인이 필요합니다.">
               <input
                 type="datetime-local"
                 step="0.001"
@@ -145,9 +143,8 @@ export function HuntExceptionRequest({
                 disabled={busy || !!created}
                 onChange={(e) => setFrom(e.target.value)}
               />
-            </label>
-            <label>
-              예외 종료
+            </HuntField>
+            <HuntField label="예외 종료" help="예외가 만료될 시각입니다. 시작 시각부터 최대 30일까지 지정할 수 있습니다.">
               <input
                 type="datetime-local"
                 step="0.001"
@@ -155,7 +152,7 @@ export function HuntExceptionRequest({
                 disabled={busy || !!created}
                 onChange={(e) => setUntil(e.target.value)}
               />
-            </label>
+            </HuntField>
           </div>
           {error && (
             <p className="hw-feedback hw-error" role="alert">
@@ -474,8 +471,7 @@ function HuntExceptionsPanelContent({ role }: { role: Role }) {
               {((role === "ADMIN" && selected.permissions.decide) ||
                 (role !== "VIEWER" && selected.permissions.revoke)) && (
                 <div className="hw-exception-form">
-                  <label>
-                    판정 근거
+                  <HuntField label="판정 근거" help="승인, 반려 또는 철회를 결정한 이유를 적으세요. 이 내용은 예외 변경 이력에 남습니다.">
                     <textarea
                       value={reason}
                       maxLength={4000}
@@ -483,18 +479,17 @@ function HuntExceptionsPanelContent({ role }: { role: Role }) {
                       disabled={busy}
                       onChange={(e) => setReason(e.target.value)}
                     />
-                  </label>
+                  </HuntField>
                   {role === "ADMIN" && selected.permissions.decide && (
                     <>
-                      <label className="hw-check">
+                      <HuntField label="범위·기간·근거를 검토했습니다." checkbox help="적용 대상, 기간, 요청자가 제시한 근거를 확인한 후 체크하세요.">
                         <input
                           type="checkbox"
                           checked={reviewed}
                           disabled={busy}
                           onChange={(e) => setReviewed(e.target.checked)}
                         />
-                        범위·기간·근거를 검토했습니다.
-                      </label>
+                      </HuntField>
                       <button
                         type="button"
                         disabled={busy || !reviewed || !reason.trim()}

@@ -21,7 +21,8 @@ type CommandShellProps = {
   username: string;
   role: Role;
   summary: DashboardSummary;
-  activeAlerts: number;
+  openIncidents?: number;
+  onCallControls?: ReactNode;
   refreshing: boolean;
   updatedAt: string;
   error: string | null;
@@ -29,7 +30,7 @@ type CommandShellProps = {
   onLogout: () => void;
 };
 
-export function CommandShell({ children, active, menu, query, onSearch, onNavigate, mobileOpen, onMobileOpen, username, role, summary, activeAlerts, refreshing, updatedAt, error, onRefresh, onLogout }: CommandShellProps) {
+export function CommandShell({ children, active, menu, query, onSearch, onNavigate, mobileOpen, onMobileOpen, username, role, summary, openIncidents, onCallControls, refreshing, updatedAt, error, onRefresh, onLogout }: CommandShellProps) {
   const sidebarRef = useRef<HTMLElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -73,7 +74,7 @@ export function CommandShell({ children, active, menu, query, onSearch, onNaviga
                 const Icon = icons[item.id as keyof typeof icons] ?? Network;
                 return <button key={item.id} type="button" aria-current={active === item.id ? 'page' : undefined} onClick={() => onNavigate(item.id)}>
                   <Icon size={18} strokeWidth={1.7} aria-hidden="true" /><span>{item.label}</span>
-                  {item.id === 'alerts' && activeAlerts > 0 ? <i className="cc-alert-dot" aria-hidden="true" /> : null}
+                  {item.id === 'alerts' && (openIncidents ?? 0) > 0 ? <i className="cc-alert-dot" aria-hidden="true" /> : null}
                 </button>;
               })}
             </div> : null;
@@ -93,8 +94,16 @@ export function CommandShell({ children, active, menu, query, onSearch, onNaviga
       <div className="cc-content">
         <header className="cc-topbar">
           <button ref={menuButtonRef} className="cc-icon-button cc-mobile-only" aria-label="모바일 메뉴 열기" aria-expanded={mobileOpen} onClick={() => onMobileOpen(!mobileOpen)}><Menu size={20} /></button>
-          <nav className="cc-breadcrumb" aria-label="탐색 경로"><span>{menu.find((item) => item.id === active)?.label ?? 'Operations'}</span><span aria-hidden="true">/</span><strong>커맨드 센터</strong></nav>
-          <div className="cc-topbar-actions"><span className="cc-sync">마지막 동기화 <time>{updatedAt}</time></span><button className="cc-icon-button" aria-label={refreshing ? '새로고침 중' : '새로고침'} title="요약 새로고침" disabled={refreshing} onClick={onRefresh}><RefreshCw size={17} className={refreshing ? 'cc-spinning' : ''} /></button><span className="cc-topbar-divider" /><button className="cc-icon-button cc-alert-button" aria-label={`알림 센터, 활성 알림 ${activeAlerts}건`} onClick={() => onNavigate('alerts')}><Bell size={19} />{activeAlerts > 0 ? <span>{activeAlerts > 99 ? '99+' : activeAlerts}</span> : null}</button></div>
+          <nav className="cc-breadcrumb" aria-label="탐색 경로">
+            <span>{menu.find((item) => item.id === active)?.label ?? 'Operations'}</span>
+            {active === 'overview' && <><span aria-hidden="true">/</span><strong>커맨드 센터</strong></>}
+          </nav>
+          <div className="cc-topbar-actions"><span className="cc-sync">마지막 동기화 <time>{updatedAt}</time></span><button className="cc-icon-button" aria-label={refreshing ? '새로고침 중' : '새로고침'} title="요약 새로고침" disabled={refreshing} onClick={onRefresh}><RefreshCw size={17} className={refreshing ? 'cc-spinning' : ''} /></button><span className="cc-topbar-divider" />
+            {onCallControls}
+            <button className="cc-icon-button cc-alert-button" aria-label={openIncidents === undefined ? '공용 보안 사건함, 건수 확인 필요' : `공용 보안 사건함, 미확인 보안 사건 ${openIncidents}건`} onClick={() => onNavigate('alerts')}>
+              <Bell size={19} aria-hidden="true" />{openIncidents !== undefined && openIncidents > 0 && <span>{openIncidents > 99 ? '99+' : openIncidents}</span>}
+            </button>
+          </div>
         </header>
         <main id="command-content" className="cc-main" tabIndex={-1}>
           {error ? <div className="cc-workspace-error" role="status"><strong>일부 정보를 불러오지 못했습니다.</strong><span>{error}</span></div> : null}

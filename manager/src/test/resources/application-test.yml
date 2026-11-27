@@ -1,4 +1,9 @@
 manager:
+  incidents:
+    webhook-url: ''
+    webhook-token: ''
+  hunt:
+    priority-enabled: false
   crypto-key: 12345678901234567890123456789012
   public-base-url: http://localhost:8780
   clickhouse:

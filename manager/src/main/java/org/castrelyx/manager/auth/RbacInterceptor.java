@@ -7,6 +7,7 @@ import org.castrelyx.manager.web.AuthController;
 import org.springframework.http.HttpMethod;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.util.UrlPathHelper;
 
 @Component
 public class RbacInterceptor implements HandlerInterceptor {
@@ -20,14 +21,18 @@ public class RbacInterceptor implements HandlerInterceptor {
 
   @Override
   public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
-    String path = request.getRequestURI();
+    String path = UrlPathHelper.defaultInstance.getPathWithinApplication(request);
     if (!path.startsWith("/api/") || isPublicPath(path)) {
       return true;
     }
     AuthUser user = authProvider.currentUser(sessionCookie(request));
     request.setAttribute(CurrentUser.REQUEST_ATTRIBUTE, user);
-    if (path.startsWith("/api/security/hunt/v2/")) {
-      if (!HttpMethod.GET.matches(request.getMethod()) && !HttpMethod.HEAD.matches(request.getMethod())) huntAccess.verify(request);
+    boolean huntApi = path.startsWith("/api/security/hunt/v2/");
+    if ((huntApi || path.startsWith("/api/security/incidents/"))
+        && !HttpMethod.GET.matches(request.getMethod()) && !HttpMethod.HEAD.matches(request.getMethod())) {
+      huntAccess.verify(request);
+    }
+    if (huntApi) {
       if (HttpMethod.POST.matches(request.getMethod()) && (path.equals("/api/security/hunt/v2/queries")
           || path.matches("/api/security/hunt/v2/queries/[^/]+/cancel")
           || path.matches("/api/security/hunt/v2/investigations/[^/]+/exports")

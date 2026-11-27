@@ -209,6 +209,64 @@ public final class HuntSql {
             + " FORMAT JSONEachRow");
   }
 
+  public Statement coverage(Instant asOf) {
+    String start = parameter(asOf.minusSeconds(86400).toString(), "String");
+    String end = parameter(asOf.toString(), "String");
+    String stored = physical ? "raw.hunt2_stored_at" : HuntReadModel.STORED_AT;
+    String id = physical ? "raw.hunt2_id" : HuntReadModel.identity("raw");
+    // Keep one compact observation per identity across the entire day, including cross-hour replays.
+    // The timestamp and the three flags must all come from the same latest eligible observation.
+    return statement("""
+        WITH '%%Y-%%m-%%dT%%H:%%i:%%S.%%fZ' AS utc_format
+        SELECT source_type, source_id, latest.3 AS event_type, count() AS count,
+          formatDateTime(min(latest.1), utc_format, 'UTC') AS oldest,
+          formatDateTime(max(latest.1), utc_format, 'UTC') AS newest,
+          countIf(latest.4) AS addressFields, countIf(latest.5) AS accountFields,
+          countIf(latest.6) AS processFields
+        FROM (
+          %s
+          SELECT raw.source_type AS source_type, raw.source_id AS source_id,
+            max(tuple(raw.observed_at, %s, raw.event_type, %s, %s, %s)) AS latest
+          FROM %s AS raw
+          PREWHERE raw.observed_at >= parseDateTime64BestEffort(%s, 3, 'UTC')
+            AND raw.observed_at < parseDateTime64BestEffort(%s, 3, 'UTC')
+          WHERE %s <= parseDateTime64BestEffort(%s, 3, 'UTC')
+          GROUP BY raw.asset_uid, raw.source_type, raw.source_id, unhex(%s)
+        )
+        GROUP BY source_type, source_id, event_type
+        ORDER BY count DESC, source_type, source_id, event_type LIMIT 200 FORMAT JSONEachRow
+        """.formatted(
+            physical ? "" : coverageJsonScopes(), stored,
+            coverageFieldPresent("src_ip"), coverageFieldPresent("actor"), coverageFieldPresent("process_name"),
+            table, start, end, stored, end, id));
+  }
+
+  private static String coverageJsonScopes() {
+    // Parse each object once. Map lookup preserves the first occurrence of a duplicate JSON key.
+    var scopes = new ArrayList<String>();
+    for (String scope : HuntFields.JSON_SCOPES) {
+      if (scope.isEmpty()) {
+        scopes.add("root_fields");
+        continue;
+      }
+      String[] path = scope.split("\\.");
+      String args = "root_fields['" + path[0] + "']";
+      for (int i = 1; i < path.length; i++) args += ", '" + path[i] + "'";
+      scopes.add("CAST(JSONExtractKeysAndValuesRaw(" + args + ") AS Map(String,String))");
+    }
+    // JSON_VALUE treats missing/empty strings and containers as empty. JSON null, numbers and
+    // booleans have a textual value. Checking the raw token keeps the same field counts.
+    return "WITH CAST(JSONExtractKeysAndValuesRaw(raw.event_json) AS Map(String,String)) AS root_fields, ["
+        + String.join(", ", scopes) + "] AS field_scopes, "
+        + "v -> v NOT IN ('', '\"\"') AND left(v, 1) NOT IN ('{', '[') AS scalar_present";
+  }
+
+  private String coverageFieldPresent(String name) {
+    if (physical) return "notEmpty(raw." + HuntReadModel.PREFIX + name + ")";
+    var tests = HuntFields.scalarKeys(name).stream().map(key -> "scalar_present(scope['" + key + "'])").toList();
+    return "arrayExists(scope -> " + String.join(" OR ", tests) + ", field_scopes)";
+  }
+
   public Statement histogram(HuntQuery query, Instant asOf) {
     long minutes =
         Math.max(1, java.time.Duration.between(query.from(), query.to()).toMinutes() / 90);

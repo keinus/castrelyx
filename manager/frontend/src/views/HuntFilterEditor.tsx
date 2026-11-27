@@ -9,6 +9,8 @@ import {
   replaceFilter,
   validateFilter,
 } from "../lib/huntFilters";
+import { HuntField, HuntHelp } from "./HuntHelp";
+import { huntFieldHelp, huntValueHelp, operatorHelp } from "./huntHelpText";
 
 export function HuntFilterEditor({
   value,
@@ -53,6 +55,7 @@ export function HuntFilterEditor({
       ? path.map((index) => index + 1).join(".")
       : "루트";
     const group = ["and", "or", "not"].includes(node.op);
+    const fieldType = fields.find((field) => field.name === node.field)?.type ?? "string";
     return (
       <fieldset
         key={name}
@@ -68,8 +71,10 @@ export function HuntFilterEditor({
         </legend>
         <div className="hw-filter-node-controls">
           {group && node.op !== "not" && (
-            <label>
-              결합
+            <HuntField
+              label="결합"
+              help={node.op === "and" ? "그룹 안의 모든 조건이 일치해야 합니다." : "그룹 안의 조건 중 하나 이상이 일치하면 됩니다."}
+            >
               <select
                 aria-label={`그룹 ${name} 결합`}
                 value={node.op}
@@ -80,7 +85,7 @@ export function HuntFilterEditor({
                 <option value="and">AND · 모두 일치</option>
                 <option value="or">OR · 하나 이상 일치</option>
               </select>
-            </label>
+            </HuntField>
           )}
           <button
             type="button"
@@ -140,8 +145,7 @@ export function HuntFilterEditor({
           </>
         ) : (
           <div className="hw-filter-row">
-            <label>
-              필드
+            <HuntField label="필드" help={huntFieldHelp(node.field)}>
               <select
                 aria-label={`조건 ${name} 필드`}
                 value={node.field ?? ""}
@@ -169,9 +173,8 @@ export function HuntFilterEditor({
                   </option>
                 ))}
               </select>
-            </label>
-            <label>
-              연산자
+            </HuntField>
+            <HuntField label="연산자" help={operatorHelp[node.op] ?? "필드와 값을 비교하는 방식을 선택하세요."}>
               <select
                 aria-label={`조건 ${name} 연산자`}
                 value={node.op}
@@ -201,12 +204,13 @@ export function HuntFilterEditor({
                   </option>
                 ))}
               </select>
-            </label>
+            </HuntField>
             {node.op !== "exists" && (
-              <label className="hw-filter-value">
-                {["in", "not_in"].includes(node.op)
-                  ? "값 · 한 줄에 하나"
-                  : "값"}
+              <HuntField
+                label={["in", "not_in"].includes(node.op) ? "값 · 한 줄에 하나" : "값"}
+                className="hw-filter-value"
+                help={huntValueHelp(fieldType, node.op)}
+              >
                 {["in", "not_in"].includes(node.op) ||
                 (node.values?.length ?? 0) > 1 ? (
                   <textarea
@@ -230,7 +234,7 @@ export function HuntFilterEditor({
                     }
                   />
                 )}
-              </label>
+              </HuntField>
             )}
           </div>
         )}
@@ -240,7 +244,10 @@ export function HuntFilterEditor({
   return (
     <section className="hw-filter-editor" aria-label="복합 조건 편집">
       <div className="hw-filter-heading">
-        <strong>조건 편집 · {size.nodes}/100</strong>
+        <strong className="hw-label-with-help">
+          조건 편집 · {size.nodes}/100
+          <HuntHelp label="조건 편집">AND는 모두 일치, OR은 하나 이상 일치, NOT은 선택한 조건이나 그룹의 결과를 뒤집습니다.</HuntHelp>
+        </strong>
         <button
           type="button"
           onClick={() => commit(appendFilter(value, leaf()))}

@@ -3,20 +3,29 @@ package org.castrelyx.manager.asset;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class AssetService {
+  private static final String TRANSFORMED_AGENT = "transformed-agent";
+  private static final Duration MAX_OBSERVATION_CLOCK_LEAD = Duration.ofMinutes(5);
   private final JdbcTemplate jdbcTemplate;
+  private final AgentAssetHistory agentHistory;
 
   public AssetService(JdbcTemplate jdbcTemplate) {
     this.jdbcTemplate = jdbcTemplate;
+    this.agentHistory = new AgentAssetHistory(jdbcTemplate);
   }
 
   public List<Asset> listAssets() {
@@ -136,12 +145,18 @@ public class AssetService {
   }
 
   public AssetSourceBinding bindSource(long assetId, SourceType sourceType, String sourceId, String sourceKey, int confidence) {
+    return bindSource(assetId, sourceType, sourceId, sourceKey, confidence, null);
+  }
+
+  private AssetSourceBinding bindSource(long assetId, SourceType sourceType, String sourceId,
+      String sourceKey, int confidence, Timestamp at) {
     Instant now = Instant.now();
     KeyHolder keyHolder = new GeneratedKeyHolder();
     jdbcTemplate.update(connection -> {
       var ps = connection.prepareStatement("""
-          insert into asset_source_bindings(asset_id, source_type, source_id, source_key, confidence, last_seen_at, created_at)
-          values (?, ?, ?, ?, ?, ?, ?)
+          insert into asset_source_bindings(
+            asset_id, source_type, source_id, source_key, confidence, last_seen_at, created_at, attributed_since)
+          values (?, ?, ?, ?, ?, ?, ?, greatest(current_timestamp(3), coalesce(?, current_timestamp(3))))
           """, new String[] {"id"});
       ps.setLong(1, assetId);
       ps.setString(2, sourceType.name());
@@ -150,10 +165,123 @@ public class AssetService {
       ps.setInt(5, confidence);
       ps.setTimestamp(6, Timestamp.from(now));
       ps.setTimestamp(7, Timestamp.from(now));
+      ps.setTimestamp(8, at);
       return ps;
     }, keyHolder);
     return source(keyHolder.getKey().longValue());
   }
+
+  @Transactional
+  public boolean observeAgentBinding(String sourceId, Instant observedAt, String assetUid, String name,
+      AssetType type, String managementIp, boolean conflictingObservation, boolean conflictingAddress) {
+    Instant at = observedAt.truncatedTo(ChronoUnit.MILLIS);
+    if (!validObservationTime(at)) return false;
+    Timestamp storedAt = Timestamp.from(at);
+    String address = AgentAssetHistory.canonicalAddress(managementIp);
+    jdbcTemplate.update("""
+        insert into agent_binding_observations
+          (source_id, observed_at, asset_uid, conflicted, management_ip, address_conflicted)
+        values (?, ?, ?, ?, ?, ?)
+        on duplicate key update source_id = source_id
+        """, sourceId, storedAt, conflictingObservation ? null : assetUid, conflictingObservation,
+        conflictingObservation || conflictingAddress ? null : address, conflictingObservation || conflictingAddress);
+    var previous = jdbcTemplate.queryForObject("""
+        select observed_at, asset_uid, conflicted, management_ip, address_conflicted
+        from agent_binding_observations where source_id = ? for update
+        """, (rs, n) -> new AgentBindingObservation(
+        rs.getTimestamp("observed_at").toInstant(), rs.getString("asset_uid"), rs.getBoolean("conflicted"),
+        rs.getString("management_ip"), rs.getBoolean("address_conflicted")), sourceId);
+    if (at.isBefore(previous.at())) return false;
+    boolean sameTime = at.equals(previous.at());
+    boolean conflict = conflictingObservation
+        || sameTime && (previous.conflicted() || !Objects.equals(assetUid, previous.assetUid()));
+    boolean addressConflict = conflict || conflictingAddress
+        || sameTime && (previous.addressConflicted() || !Objects.equals(address, previous.address()));
+    jdbcTemplate.update("""
+        update agent_binding_observations
+        set observed_at = ?, asset_uid = ?, conflicted = ?, management_ip = ?, address_conflicted = ?
+        where source_id = ?
+        """, storedAt, conflict ? null : assetUid, conflict, addressConflict ? null : address,
+        addressConflict, sourceId);
+    if (conflict) {
+      agentHistory.closeBinding(sourceId, at);
+      agentHistory.closeAddresses(sourceId, at);
+      return false;
+    }
+    if (previous.conflicted() || !Objects.equals(assetUid, previous.assetUid())) {
+      agentHistory.closeAddresses(sourceId, at);
+    }
+
+    Asset asset = upsertObservedAsset(assetUid, name, type, addressConflict ? null : address);
+    long bindingId = refreshSourceBinding(asset.id(), SourceType.AGENT, sourceId, TRANSFORMED_AGENT, 90,
+        previous.conflicted(), storedAt);
+    Timestamp confirmedAt = jdbcTemplate.queryForObject(
+        "select attributed_since from asset_source_bindings where id = ?", Timestamp.class, bindingId);
+    agentHistory.recordBinding(sourceId, asset.id(), at, confirmedAt);
+    agentHistory.recordAddress(sourceId, asset.id(), addressConflict ? null : address, at);
+    return true;
+  }
+
+  @Transactional
+  public void observeAgentInterface(String sourceId, String assetUid, String adapter, Instant observedAt,
+      Set<String> addresses, boolean conflictingSnapshot) {
+    Instant at = observedAt.truncatedTo(ChronoUnit.MILLIS);
+    if (!validObservationTime(at)) return;
+    var sources = jdbcTemplate.query("""
+        select asset_uid, conflicted from agent_binding_observations where source_id = ? for update
+        """, (rs, n) -> new InterfaceOwner(rs.getString("asset_uid"), rs.getBoolean("conflicted")), sourceId);
+    if (sources.isEmpty() || sources.getFirst().conflicted()) return;
+    String owner = sources.getFirst().assetUid();
+    if (!conflictingSnapshot && !assetUid.equals(owner)) return;
+    var owners = jdbcTemplate.query("""
+        select h.asset_id from hunt_agent_binding_history h join assets a on a.id=h.asset_id
+        where h.source_id=? and h.bound_at<=? and h.until_at is null and a.asset_uid=?
+        limit 2
+        """, (rs, n) -> rs.getLong("asset_id"), sourceId, Timestamp.from(at), owner);
+    if (owners.size() == 1) {
+      agentHistory.recordInterface(sourceId, owners.getFirst(), adapter, at, addresses, conflictingSnapshot);
+    }
+  }
+
+  public void pruneAgentHistory() {
+    agentHistory.prune();
+  }
+
+  private static boolean validObservationTime(Instant at) {
+    return !at.isBefore(Instant.EPOCH.plusSeconds(1))
+        && !at.isAfter(Instant.now().plus(MAX_OBSERVATION_CLOCK_LEAD));
+  }
+
+  public void refreshSourceBinding(long assetId, SourceType sourceType, String sourceId, String sourceKey,
+      int confidence) {
+    refreshSourceBinding(assetId, sourceType, sourceId, sourceKey, confidence, false, null);
+  }
+
+  private long refreshSourceBinding(long assetId, SourceType sourceType, String sourceId, String sourceKey,
+      int confidence, boolean restartAttribution, Timestamp at) {
+    List<Long> existing = jdbcTemplate.query("""
+        select id from asset_source_bindings
+        where source_type = ? and source_id = ? and (source_key = ? or (source_key is null and ? is null))
+        order by id
+        """, (rs, n) -> rs.getLong("id"), sourceType.name(), sourceId, sourceKey, sourceKey);
+    if (existing.isEmpty()) {
+      return bindSource(assetId, sourceType, sourceId, sourceKey, confidence, at).id();
+    }
+    long id = existing.getFirst();
+    // MariaDB evaluates SET left to right, so compare the previous asset_id first.
+    jdbcTemplate.update("""
+        update asset_source_bindings
+        set attributed_since = case when asset_id <> ? or ?
+              then greatest(current_timestamp(3), coalesce(?, current_timestamp(3))) else attributed_since end,
+            asset_id = ?, confidence = ?, last_seen_at = ?
+        where id = ?
+        """, assetId, restartAttribution, at, assetId, confidence, Timestamp.from(Instant.now()), id);
+    return id;
+  }
+
+  private record AgentBindingObservation(Instant at, String assetUid, boolean conflicted,
+                                         String address, boolean addressConflicted) {}
+  private record InterfaceOwner(String assetUid, boolean conflicted) {}
 
   public List<AssetSourceBinding> sources(long assetId) {
     return jdbcTemplate.query("""

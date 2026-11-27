@@ -3,8 +3,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { api } from '../lib/api';
-import { buildLogicalGraph, edgeAccessLabel, edgeCountLabel, endpointLabel, linkAccessLabel, logicalBroadcasts,
+import { buildLogicalGraph, edgeAccessLabel, edgeCountLabel, endpointLabel, linkAccessLabel,
   type LogicalLink, type LogicalNode, type LogicalSource, type LogicalTopology } from '../lib/logicalTopology';
+import { composeLogicalMap, inferLogicalStructure, relationLabels, type StructureRelation } from '../lib/logicalStructure';
 import { formatBytes, logicalNodeTraffic, maxTrafficDiameter, minTrafficDiameter, type NodeTraffic } from '../lib/logicalTraffic';
 import type { NetworkTopology } from '../lib/networkTopology';
 import type { Asset } from '../lib/types';
@@ -15,17 +16,17 @@ import './logical-topology.css';
 const fetchZeek = () => api.logicalTopology('zeek');
 const fetchCombined = () => api.logicalTopology('combined');
 const fetchAsus = () => api.logicalTopology('asus');
-const fetchInventory = () => api.topology();
+const fetchInventory = () => api.logicalInventory();
 const timeFormat = new Intl.DateTimeFormat('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'Asia/Seoul' });
 const number = new Intl.NumberFormat('ko-KR');
 const recordsPerPage = 15;
 
-export default function LogicalTopologyView({ assets }: { assets: Asset[] }) {
+export default function LogicalTopologyView({ assets, username }: { assets: Asset[]; username: string }) {
   const [source, setSource] = useState<LogicalSource>('combined');
   const [group, setGroup] = useState(false);
   const [query, setQuery] = useState('');
   const traffic = useRemoteData(source === 'combined' ? fetchCombined : source === 'zeek' ? fetchZeek : fetchAsus, '통신 기록을 불러오지 못했습니다.');
-  const inventory = useRemoteData(fetchInventory, '공유기 주소 목록을 불러오지 못했습니다.');
+  const inventory = useRemoteData(fetchInventory, '망 구조 수집값을 불러오지 못했습니다.');
   const { reload } = traffic;
   const { reload: reloadInventory } = inventory;
   useEffect(() => {
@@ -36,25 +37,6 @@ export default function LogicalTopologyView({ assets }: { assets: Asset[] }) {
     }, 60_000);
     return () => window.clearInterval(timer);
   }, [reload, reloadInventory]);
-  const { broadcasts, wanInterfaces } = useMemo(() => {
-    const routes = inventory.data?.routers.flatMap(router => router.sections.routes?.data.routes ?? []) ?? [];
-    const addresses = new Map(assets.filter(asset => asset.managementIp).map(asset => [asset.assetUid, asset.managementIp!]));
-    const wan = new Map<string, Set<string>>();
-    for (const router of inventory.data?.routers ?? []) {
-      const address = addresses.get(router.assetUid);
-      const interfaces = (router.sections.routes?.data.routes ?? [])
-        .filter(route => route.table === 'main' && route.type === 'unicast' && route.gateway && route.interface
-          && (route.destination === 'default' || route.destination === '0.0.0.0/0'))
-        .map(route => route.interface!);
-      if (address && interfaces.length) wan.set(address, new Set(interfaces));
-    }
-    return { wanInterfaces: wan, broadcasts: logicalBroadcasts(
-      routes.filter(route => route.table === 'main' && route.type === 'unicast' && !route.gateway && route.interface?.startsWith('br'))
-        .map(route => route.destination),
-      routes.filter(route => route.type === 'broadcast').map(route => route.destination)
-    ) };
-  }, [assets, inventory.data]);
-
   return <div className="topology-workspace logical-topology">
     <div className="logical-controls">
       <div className="logical-source" role="group" aria-label="통신 기록 출처">
@@ -69,27 +51,27 @@ export default function LogicalTopologyView({ assets }: { assets: Asset[] }) {
         </button>
       </div>
       <label className="topology-search logical-search"><Search size={16} aria-hidden="true" />
-        <Input type="search" aria-label="통신 검색" placeholder="장비명, IP, 포트, 프로토콜" value={query} onChange={event => setQuery(event.target.value)} />
+        <Input type="search" aria-label="통신 검색" placeholder="장비, IP·대역, 인터페이스, 포트" value={query} onChange={event => setQuery(event.target.value)} />
       </label>
       <label className="logical-group-option">
         <input type="checkbox" aria-label="멀티캐스트·브로드캐스트 포함" checked={group} onChange={event => setGroup(event.target.checked)} />
         <span className="logical-wide-label">멀티캐스트·브로드캐스트 포함</span><span className="logical-narrow-label">그룹 통신 포함</span>
       </label>
     </div>
-    <LogicalConnections key={`${source}:${group}:${query}`} source={source} assets={assets} query={query.trim().toLowerCase()}
-      broadcasts={broadcasts} wanInterfaces={wanInterfaces} includeGroups={group} traffic={traffic} inventory={inventory.data}
+    <LogicalConnections key={source} source={source} storageKey={JSON.stringify([username, 'logical', source])} assets={assets} query={query.trim().toLowerCase()}
+      includeGroups={group} traffic={traffic} inventory={inventory.data} inventoryError={inventory.error} inventoryLoading={inventory.loading}
       reloadInventory={reloadInventory} />
   </div>;
 }
 
-function LogicalConnections({ source, assets, query, broadcasts, wanInterfaces, includeGroups, traffic, inventory, reloadInventory }: {
-  source: LogicalSource; assets: Asset[]; query: string; broadcasts: Set<number>; wanInterfaces: ReadonlyMap<string, Set<string>>; includeGroups: boolean;
+function LogicalConnections({ source, storageKey, assets, query, includeGroups, traffic, inventory, inventoryError, inventoryLoading, reloadInventory }: {
+  source: LogicalSource; storageKey: string; assets: Asset[]; query: string; includeGroups: boolean;
   traffic: ReturnType<typeof useRemoteData<LogicalTopology>>;
-  inventory: NetworkTopology | null;
+  inventory: NetworkTopology | null; inventoryError: string; inventoryLoading: boolean;
   reloadInventory: () => Promise<void>;
 }) {
   const { data: fetched, loading, error, reload } = traffic;
-  const data = fetched?.source === source ? fetched : undefined;
+  const data = fetched?.source === source && Date.now() - fetched.untilMs <= 600000 ? fetched : undefined;
   const [selection, setSelection] = useState('');
   const [nodeSelection, setNodeSelection] = useState('');
   const detail = useRef<HTMLElement>(null);
@@ -98,18 +80,28 @@ function LogicalConnections({ source, assets, query, broadcasts, wanInterfaces, 
   const focusPending = useRef(false);
   const blocked = source === 'asus';
 
-  const graph = useMemo(() => data ? buildLogicalGraph(data, assets, broadcasts, wanInterfaces, query, includeGroups, inventory) : undefined,
-    [data, assets, broadcasts, wanInterfaces, query, includeGroups, inventory]);
-  const nodes = graph?.nodes ?? [];
-  const edges = graph?.edges ?? [];
-  const links = graph?.links ?? [];
-  const nodeTraffic = useMemo(() => graph && !blocked ? logicalNodeTraffic(graph.edges) : new Map<string, NodeTraffic>(), [graph, blocked]);
+  const structure = useMemo(() => inferLogicalStructure(inventory, assets, Date.now()), [inventory, assets, fetched, inventoryError, error]);
+  const graph = useMemo(() => {
+    const observations = data ?? { source, records: [], fromMs: 0, untilMs: 0, limited: false };
+    return composeLogicalMap(structure, buildLogicalGraph(observations, assets, query, includeGroups, structure), query);
+  }, [data, source, assets, query, includeGroups, structure]);
+  const { edges, links, relations } = graph;
+  const [overlay, setOverlay] = useState<boolean | null>(null);
+  const showTraffic = !relations.length || (overlay ?? (blocked || Boolean(query) || includeGroups));
+  const nodes = useMemo(() => {
+    if (showTraffic) return graph.nodes;
+    const attached = new Set(relations.flatMap(r => [r.a.id, r.b.id]));
+    return graph.nodes.filter(n => attached.has(n.id) || structure.nodes.has(n.id));
+  }, [showTraffic, graph.nodes, relations, structure]);
+  const nodeTraffic = useMemo(() => !blocked ? logicalNodeTraffic(graph.edges) : new Map<string, NodeTraffic>(), [graph, blocked]);
   const totalRecords = edges.reduce((total, edge) => total + edge.records.length, 0);
   const activeNode = nodes.find(node => node.id === nodeSelection);
   const nearby = activeNode ? links.filter(link => link.a.id === activeNode.id || link.b.id === activeNode.id) : [];
   const selected = links.find(link => link.id === selection);
-  const detailOpen = Boolean(selected || activeNode);
-  const selectedId = selected?.id;
+  const relation = relations.find(r => r.id === selection);
+  const structuralPeers = activeNode ? relations.filter(r => r.a.id === activeNode.id || r.b.id === activeNode.id) : [];
+  const detailOpen = Boolean(selected || activeNode || relation);
+  const selectedId = selected?.id ?? relation?.id;
   const activeNodeId = activeNode?.id;
   const zeekCount = edges.reduce((sum, edge) => sum + edge.zeekCount, 0);
   const asusCount = edges.reduce((sum, edge) => sum + edge.asusCount, 0);
@@ -139,7 +131,7 @@ function LogicalConnections({ source, assets, query, broadcasts, wanInterfaces, 
   }
 
   function pickEdge(id: string, control: Element) {
-    if (activeNode && !nearby.some(link => link.id === id)) setNodeSelection('');
+    if (activeNode && !nearby.some(link => link.id === id) && !structuralPeers.some(r => r.id === id)) setNodeSelection('');
     if (selectedId !== id) focusPending.current = true;
     lastControl.current = control;
     setSelection(id);
@@ -158,22 +150,25 @@ function LogicalConnections({ source, assets, query, broadcasts, wanInterfaces, 
   }
 
   const heading = <div className="logical-graph-heading">
-    <h3>{blocked ? '방화벽 차단 그래프' : '통신 그래프'}</h3>
-    <p>{blocked ? '점선 · ASUS 방화벽 DROP' : <>
-      <span className="logical-source-key">Z Zeek{source === 'combined' && ' · A ASUS Connections'}</span>
-    </>}
-    </p>
+    <h3>{relations.length ? '내부 망 구조' : blocked ? '방화벽 차단 그래프' : nodes.length && !links.length ? '관측된 장비' : '관측된 통신'}</h3>
+    <div className="logical-legend">
+      {relations.some(r => r.kind !== 'member') && <span className="key-structure">수집된 구조</span>}
+      {relations.some(r => ['nextHop', 'hostRoute', 'routed'].includes(r.kind)) && <span className="key-route">경로 방향</span>}
+      {relations.some(r => r.kind === 'member') && <span className="key-membership">IP 대역 일치</span>}
+      {showTraffic && links.length > 0 && <span className="key-flow">{blocked ? '차단 시도' : '관측 통신'}</span>}
+    </div>
   </div>;
 
   return <>
     <div className="logical-window">
-      <span><strong>최근 10분</strong>{data && <span className="logical-window-time">{timeFormat.format(data.fromMs)}–{timeFormat.format(data.untilMs)} KST</span>}</span>
+      <span><strong>통신 최근 10분</strong>{data && <span className="logical-window-time">{timeFormat.format(data.fromMs)}–{timeFormat.format(data.untilMs)} KST</span>}</span>
       <span className="logical-window-counts">
-        {data && <><span><b>{number.format(nodes.length)}</b> 노드</span><span><b>{number.format(links.length)}</b> 링크</span>
-          {blocked ? <span><b>{number.format(totalRecords)}</b> 차단 기록</span> : <>
+        {(data || nodes.length > 0) && <><span><b>{number.format(nodes.length)}</b> 노드</span><span>구조 관계 <b>{number.format(relations.length)}</b>개</span>
+          {data && <span>통신 링크 <b>{number.format(links.length)}</b>개</span>}
+          {data && (blocked ? <span><b>{number.format(totalRecords)}</b> 차단 기록</span> : <>
             <span>Zeek <b>{number.format(zeekCount)}</b>건</span>
             {source === 'combined' && <span>ASUS <b>{number.format(asusCount)}</b>건</span>}
-          </>}
+          </>)}
           {!includeGroups && Boolean(graph?.groupRecords) && <span>그룹 통신 <b>{number.format(graph?.groupRecords ?? 0)}</b>건 숨김</span>}
         </>}
       </span>
@@ -185,27 +180,37 @@ function LogicalConnections({ source, assets, query, broadcasts, wanInterfaces, 
       </Button>
     </div>
     {error && <p className="topology-notice is-warning" role="alert">{error}{data && ' 마지막으로 조회한 시간 범위가 표시됩니다.'}</p>}
+    {inventoryError && <p className="topology-notice is-warning" role="alert">{inventoryError}</p>}
+    {Boolean(inventory?.unavailable?.length) && <p className="topology-notice is-warning" role="status">{inventory!.unavailable!.join(', ')} 자료를 불러오지 못했습니다.</p>}
+    {structure.staleSections > 0 && <p className="topology-notice" role="status">수집 시각이 유효 범위를 벗어난 망 자료 {structure.staleSections}개를 제외했습니다.</p>}
     {data?.limited && <p className="topology-notice is-warning" role="status">수집원별로 최근 5,000건까지 표시합니다.</p>}
     <div className={`logical-layout${detailOpen ? ' has-detail' : ''}`}>
       <section ref={map} tabIndex={-1} className={`logical-map ${blocked ? 'is-blocked' : ''}`} aria-label="논리적 통신 연결도">
-        {links.length ? <LogicalNetworkGraph heading={heading} nodes={nodes} links={links} traffic={nodeTraffic} source={source} activeEdge={selectedId} activeNode={activeNodeId}
+        {nodes.length ? <LogicalNetworkGraph heading={heading} query={query} includeGroups={includeGroups} storageKey={storageKey} nodes={nodes} links={showTraffic ? links : []}
+          relations={relations} overlayControl={relations.length > 0 && links.length > 0 && <label className="logical-number-toggle">
+            <input type="checkbox" checked={showTraffic} onChange={event => { setOverlay(event.target.checked); resetSelection(); }} />통신선 표시
+          </label>} traffic={nodeTraffic} source={source} activeEdge={selectedId} activeNode={activeNodeId}
           onEdge={pickEdge} onNode={pickNode} onReset={closeDetail} /> : <>
           <header className="logical-graph-toolbar">{heading}</header>
           <p className="logical-empty" role="status">
-            {loading ? '최근 10분 통신을 조회하는 중입니다.' : error && !data ? '통신 기록을 표시할 수 없습니다.'
-              : query || (!includeGroups && graph?.groupRecords) ? '현재 조건에 맞는 통신이 없습니다.' : '최근 10분 동안 수집된 기록이 없습니다.'}
+            {loading || inventoryLoading ? '최근 망 구조와 통신을 조회하는 중입니다.' : query || (!includeGroups && graph.groupRecords)
+              ? '현재 조건에 맞는 망 구조나 통신이 없습니다.' : '최근 10분 동안 표시할 망 구조나 통신 기록이 없습니다.'}
           </p>
         </>}
-        {!blocked && data && <div className="logical-coverage">
-          <span className="logical-coverage-note" title="조회 시간에 걸친 Zeek 연결의 전체 IP 바이트를 합산합니다. 바이트 미측정은 —로 표시합니다.">
+        {nodes.length > 0 && <div className="logical-coverage">
+          {!relations.length && <span>망 소속을 확인할 근거가 없어 관측한 단말만 표시합니다.</span>}
+          {Boolean(inventory?.interfaces?.length) && <span>에이전트 인터페이스는 최근 2시간의 최신 상태입니다.</span>}
+          {!showTraffic && graph.nodes.length > nodes.length && <span>통신선 표시를 켜면 통신에서만 관측된 노드 {graph.nodes.length - nodes.length}개도 보입니다.</span>}
+          {showTraffic && !blocked && data && <span className="logical-coverage-note" title="조회 시간에 걸친 Zeek 연결의 전체 IP 바이트를 합산합니다. 바이트 미측정은 —로 표시합니다.">
             <CircleHelp size={13} aria-hidden="true" />원 지름 {minTrafficDiameter}–{maxTrafficDiameter}px · Zeek IP 바이트 합계
-          </span>
-          {source === 'combined' && <span title="ASUS는 1분 간격으로 활성 연결을 관측합니다. 두 수집원에 같은 연결이 포함될 수 있습니다.">
+          </span>}
+          {showTraffic && source === 'combined' && data && <span title="ASUS는 1분 간격으로 활성 연결을 관측합니다. 두 수집원에 같은 연결이 포함될 수 있습니다.">
             {coverage?.samples ? `ASUS 스냅샷 ${coverage.samples}회 · ${timeFormat.format(coverage.firstMs ?? data.fromMs)}–${timeFormat.format(coverage.lastMs ?? data.untilMs)} KST` : '최근 10분 ASUS 스냅샷 없음'}
           </span>}
         </div>}
       </section>
-      {detailOpen && <CommunicationDetail key={selectedId ?? activeNodeId} link={selected} source={source} detailRef={detail}
+      {detailOpen && <CommunicationDetail key={selectedId ?? activeNodeId} link={selected} relation={relation} structuralPeers={structuralPeers}
+        notes={graph.notes.get(activeNodeId ?? '') ?? []} source={source} detailRef={detail}
         node={activeNode} traffic={activeNodeId ? nodeTraffic.get(activeNodeId) : undefined} nearby={nearby} onEdge={pickRelatedEdge} onClose={closeDetail} />}
     </div>
   </>;
@@ -216,8 +221,9 @@ const assetTypeLabels: Record<string, string> = {
   WINDOWS_HOST: 'Windows 호스트', NETWORK_DEVICE: '네트워크 장비'
 };
 
-function CommunicationDetail({ link, source, detailRef, onClose, node, traffic, nearby, onEdge }: {
+function CommunicationDetail({ link, relation, structuralPeers, notes, source, detailRef, onClose, node, traffic, nearby, onEdge }: {
   link?: LogicalLink; source: LogicalSource; detailRef: Ref<HTMLElement>; onClose: () => void;
+  relation?: StructureRelation; structuralPeers: StructureRelation[]; notes: string[];
   node?: LogicalNode; traffic?: NodeTraffic; nearby: LogicalLink[]; onEdge: (id: string) => void;
 }) {
   const [direction, setDirection] = useState('');
@@ -226,7 +232,8 @@ function CommunicationDetail({ link, source, detailRef, onClose, node, traffic, 
   const edge = link?.directions.find(item => item.id === direction) ?? link?.directions[0];
   const pages = Math.max(1, Math.ceil((edge?.records.length ?? 0) / recordsPerPage));
   const currentPage = Math.min(page, pages - 1);
-  const deviceDetail = node && !edge;
+  const deviceDetail = node && !edge && !relation;
+  const isNetwork = node?.kind === 'subnet' || node?.kind === 'interface' || node?.kind === 'gateway';
   const nodeType = node?.asset?.assetType;
   const nodeDescription = node?.asset?.description?.trim();
   return <section className={`logical-detail ${blocked ? 'is-blocked' : ''}`} aria-label="통신 기록" ref={detailRef} tabIndex={-1}
@@ -237,18 +244,35 @@ function CommunicationDetail({ link, source, detailRef, onClose, node, traffic, 
       }
     }}>
     <header className="logical-panel-header">
-      <div><h3>{deviceDetail ? '장비 상세' : '통신 기록'}</h3>{edge ? <p className="logical-detail-title"><b>{edge.from.label}</b><ArrowRight size={14} aria-hidden="true" /><b>{edge.to.label}</b></p>
+      <div><h3>{relation ? '연결 근거' : deviceDetail ? isNetwork ? '망 구조 상세' : '장비 상세' : '통신 기록'}</h3>
+        {relation ? <p className="logical-detail-title"><b>{relation.a.label}</b><ArrowRight size={14} aria-hidden="true" /><b>{relation.b.label}</b></p>
+        : edge ? <p className="logical-detail-title"><b>{edge.from.label}</b><ArrowRight size={14} aria-hidden="true" /><b>{edge.to.label}</b></p>
         : node && <p className="logical-detail-title"><b>{node.label}</b></p>}</div>
       <Button variant="ghost" size="icon" type="button" aria-label="통신 기록 닫기" title="통신 기록 닫기" onClick={onClose}><X aria-hidden="true" /></Button>
     </header>
+    {relation && <div className="logical-proof">
+      <strong>{relationLabels[relation.kind]}</strong>
+      {relation.kind === 'member' && <p>관측된 IP가 이 대역의 범위에 들어갑니다. 실제 접속 포트는 수집 정보로 확인할 수 없습니다.</p>}
+      <ul>{relation.evidence.map(value => <li key={value}>{value}</li>)}</ul>
+    </div>}
     {deviceDetail && <>
       <dl className="logical-node-meta">
         {node.address && <DetailValue name="IP 주소">{node.address}</DetailValue>}
+        {node.mac && <DetailValue name="MAC 주소">{node.mac.toUpperCase()}</DetailValue>}
+        {node.subtitle && <DetailValue name="관측 위치">{node.subtitle}</DetailValue>}
         {nodeType && <DetailValue name="장비 유형">{assetTypeLabels[nodeType] ?? nodeType}</DetailValue>}
         {node.asset?.location && <DetailValue name="위치">{node.asset.location}</DetailValue>}
         {nodeDescription && <DetailValue name="설명">{nodeDescription}</DetailValue>}
       </dl>
-      {!blocked && <div className="logical-device-traffic">
+      {notes.length > 0 && <ul className="logical-proof">{notes.map(value => <li key={value}>{value}</li>)}</ul>}
+      {structuralPeers.length > 0 && <>
+        <h4 className="logical-peer-title">구조 관계 {structuralPeers.length}개</h4>
+        <ul className="logical-neighbor-list">{structuralPeers.map(r => <li key={r.id}>
+          <button type="button" onClick={() => onEdge(r.id)}><span>{(r.a.id === node.id ? r.b : r.a).label}</span> · {relationLabels[r.kind]}</button>
+        </li>)}</ul>
+      </>}
+      {!structuralPeers.length && !isNetwork && node.kind === 'device' && !notes.length && <p className="logical-proof">망 소속을 확인할 수 있는 인터페이스나 대역 정보가 없습니다.</p>}
+      {!blocked && !isNetwork && <div className="logical-device-traffic">
         <dl>
           <DetailValue name="TX · 송신 누적">{formatBytes(traffic?.tx)}</DetailValue>
           <DetailValue name="RX · 수신 누적">{formatBytes(traffic?.rx)}</DetailValue>
@@ -299,7 +323,7 @@ function CommunicationDetail({ link, source, detailRef, onClose, node, traffic, 
         </ul>
       </div>
       {pages > 1 && <PageControls label="통신 기록 페이지" page={currentPage} pages={pages} change={setPage} />}
-    </> : <ul className="logical-neighbor-list">
+    </> : !relation && <ul className="logical-neighbor-list">
       {nearby.map(item => <li key={item.id}><button type="button" onClick={() => onEdge(item.id)} aria-label={linkAccessLabel(item, source)}>
         {item.directions.map(direction => <span className="logical-neighbor-direction" key={direction.id}>
           <span>{direction.from.label} → {direction.to.label}</span><b>{edgeCountLabel(direction, source)}</b>

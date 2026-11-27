@@ -1,4 +1,5 @@
 import type { Page, Route } from '@playwright/test';
+import { incidentFixture, incidentId, incidentMatch } from './incidentFixture';
 
 type MockAsset = { id?: number; assetUid: string; name: string; assetType: string; managementIp?: string; location?: string; description?: string; status: string };
 type MockMetricAsset = ReturnType<typeof metricOverview>['assets'][number];
@@ -18,6 +19,29 @@ export async function mockApi(page: Page, role: 'ADMIN' | 'OPERATOR' | 'VIEWER' 
     user: { username: role.toLowerCase(), role }
   }));
   await page.route('/api/auth/logout', routeJson({}, 204));
+  let incident = { ...incidentFixture, acknowledgedBy: null as string | null, resolvedBy: null as string | null };
+  await page.route(/\/api\/security\/incidents(?:\?|$)/, async route => {
+    const params = new URL(route.request().url()).searchParams;
+    const matches = !params.get('status') || params.get('status') === incident.status;
+    await route.fulfill({ json: { items: matches ? [incident] : [], total: matches ? 1 : 0, openCount: incident.status === 'OPEN' ? 1 : 0, notificationConfigured: true } });
+  });
+  await page.route('/api/security/hunt/v2/session', routeJson({ csrfToken: 'fixture-token' }));
+  const path = '/api/security/incidents/' + incidentId;
+  await page.route(path, async route => { await route.fulfill({ json: { ...incident, match: incidentMatch } }); });
+  for (const action of ['acknowledge', 'resolve']) {
+    await page.route(path + '/' + action, async route => {
+      if (role === 'VIEWER' || route.request().method() !== 'POST' || route.request().headers()['x-hunt-csrf'] !== 'fixture-token') {
+        await route.fulfill({ status: 403, json: {} }); return;
+      }
+      incident = action === 'acknowledge' ? { ...incident, status: 'ACKNOWLEDGED', acknowledgedBy: role.toLowerCase() }
+        : { ...incident, status: 'RESOLVED', resolvedBy: role.toLowerCase() };
+      await route.fulfill({ json: { ...incident, match: incidentMatch } });
+    });
+  }
+  await page.route(/\/api\/security\/hunt\/v2\/priority-cases(?:\?|$)/, routeJson({
+    status: 'READY', message: '', lastAttemptAt: '2026-06-11T13:34:00Z', lastSuccessAt: '2026-06-11T13:34:00Z', cases: []
+  }));
+  await page.route(/\/api\/security\/hunt\/v2\/(?:fields|scenarios|resources\/(?:saved-search|investigation|rule))$/, routeJson([]));
   await page.route('/api/dashboards/overview', routeJson({
     activeAssets: 3,
     criticalAlerts: 1,

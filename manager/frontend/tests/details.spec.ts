@@ -66,6 +66,7 @@ test('failed incident actions are visible and leave the alert actionable', async
   await page.route('/api/alerts/1/acknowledge', routeJson({ error: 'Service unavailable' }, 503));
   await page.goto('/');
   await page.getByRole('button', { name: 'Incidents', exact: true }).click();
+  await page.getByRole('button', { name: '운영 알림', exact: true }).click();
   await page.getByRole('button', { name: '확인', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('알림을 처리하지 못했습니다.');
   await expect(page.getByRole('cell', { name: 'ACTIVE', exact: true })).toBeVisible();
@@ -76,11 +77,14 @@ test('Hunt sends the selected asset to the server before applying its result lim
   await mockApi(page);
   await page.goto('/');
   await page.getByRole('button', { name: 'Hunt', exact: true }).click();
+  await expect(page.getByRole('button', { name: '우선 조사', exact: true })).toHaveAttribute('aria-current', 'page');
+  await page.getByRole('button', { name: '기존 분석' }).click();
+  await page.getByRole('button', { name: '전체 기간 원문 검색' }).click();
   await expect(page.getByText('SSH login failed for alice')).toBeVisible();
   const request = page.waitForRequest((req) => req.url().includes('/api/agent/logs?') && req.url().includes('assetUid=edge-router'));
   await page.getByLabel('Log asset').selectOption('edge-router');
   expect(new URL((await request).url()).searchParams.get('limit')).toBe('300');
-  await expect(page.getByText('수집된 agent log 없음')).toBeVisible();
+  await expect(page.getByText('조건에 맞는 로그가 없습니다.')).toBeVisible();
 });
 
 test('SNMP failures are not presented as zero healthy targets', async ({ page }) => {

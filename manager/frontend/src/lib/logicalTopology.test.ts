@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { buildLogicalGraph, type Communication, type LogicalTopology } from './logicalTopology';
 import { logicalNodeTraffic, trafficDiameter, minTrafficDiameter, maxTrafficDiameter } from './logicalTraffic';
 import type { NetworkTopology } from './networkTopology';
+import { inferLogicalStructure } from './logicalStructure';
 import type { Asset } from './types';
 
 const untilMs = Date.parse('2026-11-14T12:00:00Z');
@@ -20,12 +21,13 @@ const inventory: NetworkTopology = { routers: [{ assetUid: router.assetUid, sect
 
 function row(sourceIp: string, destinationIp: string, captureSource: Communication['captureSource'] = 'zeek'): Communication {
   return { startMs: untilMs - 1000, endMs: untilMs, sourceIp, destinationIp, captureSource,
-    protocol: 'tcp', sourcePort: 40000, destinationPort: 443 };
+    protocol: 'tcp', sourcePort: 40000, destinationPort: 443,
+    sourceLocal: sourceIp === external ? false : undefined, destinationLocal: destinationIp === external ? false : undefined };
 }
 
 function graphFor(records: Communication[], assets = [router], topology = inventory, query = '') {
   const data: LogicalTopology = { source: 'combined', fromMs: untilMs - 600000, untilMs, limited: false, records };
-  return buildLogicalGraph(data, assets, new Set(), new Map(), query, false, topology);
+  return buildLogicalGraph(data, assets, query, false, inferLogicalStructure(topology, assets, untilMs));
 }
 
 it('uses the registered asset for both observed addresses of one device and keeps direction records on one link', () => {

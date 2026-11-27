@@ -26,6 +26,7 @@ test('login flow enters the NMS console', async ({ page }) => {
   }));
   await page.route('/api/assets', routeJson([]));
   await page.route('/api/alerts', routeJson([]));
+  await page.route(/\/api\/security\/incidents(?:\?|$)/, routeJson({ items: [], total: 0, openCount: 0, notificationConfigured: false }));
 
   await page.goto('/');
   await page.getByLabel('비밀번호').fill('correct-password');

@@ -27,6 +27,7 @@ test('CastrelSign and LogParser have dedicated navigation panels', async ({ page
   await popup.close();
 
   await page.getByRole('button', { name: 'Incidents' }).click();
+  await page.getByRole('button', { name: '운영 알림' }).click();
   await expect(page.getByText('CPU threshold exceeded')).toBeVisible();
 });
 
@@ -47,7 +48,8 @@ test('operator can acknowledge and resolve alerts', async ({ page }) => {
 
   await page.goto('/');
   await page.getByRole('button', { name: 'Incidents' }).click();
-  await page.getByRole('button', { name: '확인' }).click();
+  await page.getByRole('button', { name: '운영 알림' }).click();
+  await page.getByRole('button', { name: '확인', exact: true }).click();
   await page.getByLabel('status').selectOption('ACKNOWLEDGED');
   await expect(page.getByRole('cell', { name: 'ACKNOWLEDGED' })).toBeVisible();
 

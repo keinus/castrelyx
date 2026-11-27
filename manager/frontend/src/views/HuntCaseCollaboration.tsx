@@ -6,7 +6,6 @@ import {
   Field,
   FieldDescription,
   FieldGroup,
-  FieldLabel,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -18,6 +17,7 @@ import {
   type HuntCaseWorkflow,
   type HuntResource,
 } from "../lib/huntApi";
+import { HuntField } from "./HuntHelp";
 
 const labels: Record<string, string> = {
   REQUESTED: "검토 요청",
@@ -262,17 +262,16 @@ export function HuntCaseCollaboration({
           {workflow.permissions.manage && (
             <FieldGroup>
               <Field>
-                <FieldLabel htmlFor={`case-${item.id}-analyst-search`}>
-                  분석가 검색
-                </FieldLabel>
-                <div className="flex gap-2">
-                  <Input
-                    id={`case-${item.id}-analyst-search`}
-                    value={search}
-                    maxLength={120}
-                    onChange={(event) => setSearch(event.target.value)}
-                    disabled={busy}
-                  />
+                <div className="flex flex-wrap items-end gap-2">
+                  <HuntField label="분석가 검색" className="hw-grow-field" help="이름 또는 계정으로 조사 담당자나 독립 검토자를 찾습니다.">
+                    <Input
+                      id={`case-${item.id}-analyst-search`}
+                      value={search}
+                      maxLength={120}
+                      onChange={(event) => setSearch(event.target.value)}
+                      disabled={busy}
+                    />
+                  </HuntField>
                   <Button
                     type="button"
                     variant="outline"
@@ -288,10 +287,7 @@ export function HuntCaseCollaboration({
                   </FieldDescription>
                 )}
               </Field>
-              <Field>
-                <FieldLabel htmlFor={`case-${item.id}-assignee`}>
-                  조사 담당자
-                </FieldLabel>
+              <HuntField label="조사 담당자" help="증거를 확인하고 조사 내용을 업데이트할 분석가를 지정합니다.">
                 <NativeSelect
                   id={`case-${item.id}-assignee`}
                   value={assignee}
@@ -309,32 +305,31 @@ export function HuntCaseCollaboration({
                     </option>
                   ))}
                 </NativeSelect>
-              </Field>
+              </HuntField>
               <Field>
-                <FieldLabel htmlFor={`case-${item.id}-reviewer`}>
-                  독립 검토자
-                </FieldLabel>
-                <NativeSelect
-                  id={`case-${item.id}-reviewer`}
-                  value={reviewer}
-                  onChange={(event) => setReviewer(event.target.value)}
-                  disabled={busy || stale}
-                >
-                  <option value="">미지정</option>
-                  {choices.map((value) => (
-                    <option
-                      key={value.id}
-                      value={value.id}
-                      disabled={
-                        !value.enabled ||
-                        value.role === "VIEWER" ||
-                        String(value.id) === assignee
-                      }
-                    >
-                      {person(value)}
-                    </option>
-                  ))}
-                </NativeSelect>
+                <HuntField label="독립 검토자" help="제출된 조사와 증거를 검토할 별도의 분석가를 지정합니다.">
+                  <NativeSelect
+                    id={`case-${item.id}-reviewer`}
+                    value={reviewer}
+                    onChange={(event) => setReviewer(event.target.value)}
+                    disabled={busy || stale}
+                  >
+                    <option value="">미지정</option>
+                    {choices.map((value) => (
+                      <option
+                        key={value.id}
+                        value={value.id}
+                        disabled={
+                          !value.enabled ||
+                          value.role === "VIEWER" ||
+                          String(value.id) === assignee
+                        }
+                      >
+                        {person(value)}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </HuntField>
                 <FieldDescription>
                   담당자·제출자·마지막 작성자와 다른 분석가가 검토합니다. 지정된
                   분석가는 개인 조사도 열람합니다.
@@ -382,10 +377,7 @@ export function HuntCaseCollaboration({
             workflow.permissions.decide ||
             workflow.permissions.reopen) && (
             <FieldGroup>
-              <Field>
-                <FieldLabel htmlFor={`case-${item.id}-reason`}>
-                  요청·판정·재개 이유
-                </FieldLabel>
+              <HuntField label="요청·판정·재개 이유" help="검토할 쟁점, 판정 근거 또는 다시 조사할 이유를 적으세요. 변경 이력에 남습니다.">
                 <Textarea
                   id={`case-${item.id}-reason`}
                   value={reason}
@@ -394,10 +386,7 @@ export function HuntCaseCollaboration({
                   onChange={(event) => setReason(event.target.value)}
                   disabled={busy}
                 />
-                <FieldDescription>
-                  검토할 쟁점이나 판정 근거를 기록하세요. 변경 이력에 남습니다.
-                </FieldDescription>
-              </Field>
+              </HuntField>
               <div className="flex flex-wrap gap-2">
                 {workflow.permissions.edit && (
                   <Button
