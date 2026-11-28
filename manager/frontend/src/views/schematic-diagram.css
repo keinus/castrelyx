@@ -1,0 +1,37 @@
+.net-map { overflow:visible; font:14px "Segoe UI","Malgun Gothic",sans-serif; color:#234753 }
+.net-map .zone-wan { --wire:#536e80; --tint:#f2f6fa; --border:#c7d6e1 }
+.net-map .zone-lan { --wire:#21745f; --tint:#f0f7f3; --border:#c3dacf }
+.net-map .zone-wifi { --wire:#396c92; --tint:#f0f6fb; --border:#c6d8e6 }
+.net-map .zone-vpn { --wire:#755b97; --tint:#f6f3fa; --border:#d9cfe4 }
+.net-map .zone-observed { --wire:#60717b; --tint:#f6f7f8; --border:#d3dbde }
+.net-map .zone-core { --wire:#185f56 }
+.net-map text { fill:#1f3944; pointer-events:none }
+.net-map .zone-back { fill:var(--tint); stroke:var(--border); stroke-width:1.2 }
+.net-map .zone-title { font-size:20px; font-weight:700 }
+.net-map .zone-info,.net-map .lane-note { fill:#506976; font-size:13px }
+.net-map .zone-hit,.net-map .hitbox { fill:transparent; stroke:transparent }
+.net-map .section-action,.net-map .station,.net-map .flow-tag { cursor:pointer }
+.net-map .section-action:focus-visible .zone-hit { stroke:#1d7795 }
+.net-map .station .symbol { color:var(--wire); overflow:visible }
+.net-map .station .name { font-size:14px; font-weight:650 }
+.net-map .station .ip,.net-map .alias { font:13px Consolas,"Malgun Gothic",monospace; fill:#405a64 }
+.net-map .core-name { font-size:17px; font-weight:720 }
+.net-map .station .hitbox { rx:6 }
+.command-shell .net-map .station[data-topology-node] > .hitbox { pointer-events:all }
+.net-map .station:hover .hitbox,.net-map .station:focus-visible .hitbox,.net-map .station.selected .hitbox { fill:#e4f2ee; stroke:#24796c; stroke-width:1.6 }
+.net-map .station.peer .hitbox { fill:#fff4e8; stroke:#ad591f; stroke-width:1.5 }
+.net-map .station.match .hitbox { stroke:#36779c; stroke-dasharray:3 2 }
+.net-map .muted { opacity:.33 }
+.net-map .station.muted:hover,.net-map .station.muted:focus-visible { opacity:1 }
+.net-map .wire { fill:none; stroke:var(--wire); stroke-width:2; stroke-linecap:round; stroke-linejoin:round }
+.net-map .member { stroke-dasharray:3 4 }
+.net-map .wire-hit { fill:none; stroke:transparent; stroke-width:11; pointer-events:stroke; cursor:pointer }
+.net-map .wire-group:focus-visible .wire,.net-map .wire-group:hover .wire { stroke-width:3.6 }
+.net-map .dot { fill:white; stroke:var(--wire); stroke-width:1.5 }
+.net-map .flow-halo { fill:none; stroke:white; stroke-width:6; stroke-linejoin:round }
+.net-map .flow-path { fill:none; stroke:#ae501e; stroke-width:2.6; stroke-dasharray:9 4 2 4; stroke-linejoin:round; stroke-linecap:round }
+.net-map .flow-tag rect { fill:#fff5e9; stroke:#dfb38f }
+.net-map .flow-tag text { fill:#95471b; font:600 12px Consolas,"Malgun Gothic",monospace }
+.net-map .alias { fill:#6a4e89; font-size:12px; paint-order:stroke; stroke:#faf8fc; stroke-width:5px; stroke-linejoin:round }
+.net-map .section-action:focus,.net-map .station:focus,.net-map .wire-group:focus,.net-map .flow-tag:focus { outline:none }
+.net-map .flow-tag:focus-visible rect { stroke:#984d1d; stroke-width:2 }

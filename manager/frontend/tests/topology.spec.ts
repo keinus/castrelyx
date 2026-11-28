@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 import { mockApi, routeJson } from './fixtures';
 
 test.beforeEach(async ({ page }) => {
@@ -40,6 +41,77 @@ async function dragNode(page: Page, node: Locator) {
   return box;
 }
 
+test('draws forty unique devices on interface rails and follows one real peer at a time', async ({ page }) => {
+  const now = Date.now(), observedAt = new Date(now).toISOString();
+  const addr = (i: number) => '192.168.50.' + i;
+  const managed = ['x86host', 'nas', 'controller', 'node1', 'security'];
+  const assets = ['router', ...managed].map((name, i) => ({ id: i + 1, assetUid: name, name, assetType: i ? 'LINUX_SERVER' : 'ROUTER',
+    managementIp: addr(i ? 20 + i : 1), status: 'ACTIVE' }));
+  const leases = Array.from({ length: 28 }, (_, i) => ({ mac: '02:00:00:00:00:' + (i + 1).toString(16).padStart(2, '0'),
+    hostname: (i < 16 ? 'pc-' : 'wifi-') + (i + 1), address: addr(i + 100) }));
+  const stations = leases.slice(16).map((l, i) => ({ ...l, address: i ? l.address : undefined, hostname: i ? l.hostname : undefined,
+    interface: i < 6 ? 'radio0' : 'radio1' }));
+  const vpn = [3, 4, 5, 6, 7, 8, 9].map(i => ({ destination: '10.6.0.' + i + '/32', interface: 'wgs1' }));
+  const routes = [{ destination: 'default', interface: 'eth4', gateway: '203.0.113.1' },
+    { destination: '203.0.113.0/25', interface: 'eth4' }, { destination: '192.168.50.0/24', interface: 'br0' },
+    { destination: '192.168.50.248/29', interface: 'wgs1' }, ...vpn];
+  await page.route('/api/assets', routeJson(assets));
+  await page.route('/api/topology/structure', routeJson({ routers: [{ assetUid: 'router', sections: {
+    wireless: { observedAt, data: { radios: [{ interface: 'radio0', ssid: 'Office' }, { interface: 'radio1', ssid: 'Office 5G' }], stations } },
+    dhcp: { observedAt, data: { leases: leases.filter((_, i) => i !== 16) } }, routes: { observedAt, data: { policyCount: 0, routes } }
+  } }], interfaces: assets.slice(1).flatMap(a => [
+    { assetUid: a.assetUid, sourceId: a.name, name: 'lan0', observedAt, addresses: [a.managementIp + '/24', 'fd12:3456:789a::' + a.id + '/64'] },
+    ...(a.name === 'controller' ? [{ assetUid: a.assetUid, sourceId: a.name, name: 'wg0', observedAt, addresses: ['10.6.0.5/32'] }] : [])
+  ]) }));
+  const records = ['10.6.0.5', addr(121)].map(sourceIp => ({ startMs: now - 2000, endMs: now, protocol: 'tcp', sourceIp,
+    sourceLocal: true, destinationIp: addr(22), destinationLocal: true, destinationPort: 445, captureSource: 'zeek' }));
+  await page.route('/api/topology/logical?source=combined', routeJson({ source: 'combined', fromMs: now - 600000, untilMs: now, records }));
+  await page.goto('/?view=topology');
+  const map = page.getByRole('region', { name: '논리적 통신 연결도' });
+  await expect(map.locator('.schematic-heading')).toContainText('장비 40대');
+  await map.getByRole('button', { name: '전체 화면', exact: true }).click();
+  await expect(map.getByRole('button', { name: '전체 화면 닫기' })).toBeVisible();
+  expect((await map.boundingBox())!.width).toBe(page.viewportSize()!.width);
+  await page.keyboard.press('Escape');
+  await expect(map.getByRole('button', { name: '전체 화면', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  const devices = map.locator('.station[aria-label^="장비 "]');
+  await expect(devices).toHaveCount(40);
+  for (const device of await devices.all()) await expect(device).toBeInViewport({ ratio: .99 });
+  await map.screenshot({ path: test.info().outputPath('40-device-overview.png') });
+  const nas = map.getByRole('button', { name: /^장비 nas / });
+  await expect(nas).toHaveAttribute('data-interface', 'br0');
+  await expect(map.getByRole('button', { name: /^장비 02:00:00:00:00:11/ }).locator('text')).toHaveCount(2);
+  const coords = await devices.evaluateAll(items => items.map(n => n.getAttribute('transform')));
+  await nas.click();
+  const peers = map.getByRole('combobox', { name: '통신 상대', exact: true });
+  await expect(peers.locator('option')).toHaveCount(2);
+  await peers.selectOption({ label: 'wifi-22 · TCP/445' });
+  await expect(map.locator('[data-selected-flow]')).toHaveCount(1);
+  await expect(map.locator('.station.peer')).toContainText('wifi-22');
+  await map.screenshot({ path: test.info().outputPath('wireless-peer.png') });
+  expect(await devices.evaluateAll(items => items.map(n => n.getAttribute('transform')))).toEqual(coords);
+  await map.getByRole('button', { name: '통신 기록 보기' }).click();
+  await expect(page.getByRole('region', { name: '통신 기록' })).toContainText(addr(22) + ':445');
+  await page.getByRole('button', { name: '통신 기록 닫기' }).click();
+  const search = page.getByRole('searchbox', { name: '통신 검색' });
+  await search.fill('10.6.0.5'); await search.press('Enter');
+  await expect(map.locator('.station.selected')).toContainText('controller');
+  await expect(map.locator('.schematic-inspector')).toContainText('192.168.50.23');
+  await expect(map.locator('.schematic-inspector')).toContainText('10.6.0.5');
+  await map.getByRole('button', { name: '전체 맞춤' }).click();
+  await expect(map.getByRole('combobox', { name: '지도 구역' })).toHaveValue('all');
+  const [file] = await Promise.all([page.waitForEvent('download'), map.getByRole('button', { name: '도면 저장' }).click()]);
+  const xml = await readFile((await file.path())!, 'utf8');
+  expect(await page.evaluate(text => {
+    const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+    return { valid: !doc.querySelector('parsererror'), devices: doc.querySelectorAll('.station[aria-label^="장비 "]').length };
+  }, xml)).toEqual({ valid: true, devices: 40 });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await map.getByRole('combobox', { name: '지도 구역' }).selectOption('wifi');
+  await expect(map.getByRole('button', { name: '무선 접속 구역 확대' })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
 test('opens the inferred map first and explains collected routes even with no assets or communications', async ({ page }) => {
   const observedAt = new Date().toISOString();
   await page.route('/api/assets', routeJson([]));
@@ -68,7 +140,8 @@ test('opens the inferred map first and explains collected routes even with no as
   await detail.getByRole('button', { name: '통신 기록 닫기' }).click();
   await expect(route).toBeFocused();
   await page.getByRole('searchbox', { name: '통신 검색' }).fill('fabric.27');
-  await expect(map.getByRole('button', { name: /^대역 10\.42\.32\.0\/20 / })).toHaveCount(1);
+  await expect(map.locator('.station.match')).toHaveCount(1);
+  await expect(map.getByRole('button', { name: /^대역 10\.42\.32\.0\/20 / })).toHaveCount(2);
   await page.getByRole('searchbox', { name: '통신 검색' }).clear();
   await expect(map.getByRole('button', { name: /^대역 10\.42\.32\.0\/20 / })).toHaveCount(2);
 });
@@ -84,6 +157,7 @@ test('derives an address range from agents alone and distinguishes it from obser
   await expect(map.getByRole('button', { name: /^대역 10\.14\.0\.0\/22 / })).toBeVisible();
   await expect(map.locator('.structure-wire.is-assigned')).toHaveCount(2);
   await expect(map.locator('.logical-link-line')).toHaveCount(0);
+  await page.getByRole('button', { name: '전체 통신 그래프', exact: true }).click();
   await map.getByRole('checkbox', { name: '통신선 표시' }).check();
   await expect(map.locator('.logical-link-line')).toHaveCount(2);
   await expect(map.locator('.structure-wire.is-assigned')).toHaveCount(2);
@@ -109,6 +183,7 @@ test('moves a device independently of selection and restores its automatic layou
 
 test('moves a logical node with its link and keeps the position when data refreshes', async ({ page }) => {
   await page.goto('/?view=topology&topology=logical');
+  await page.getByRole('button', { name: '전체 통신 그래프', exact: true }).click();
   const map = page.getByRole('region', { name: '논리적 통신 연결도' });
   await map.getByRole('checkbox', { name: '통신선 표시' }).check();
   const node = map.getByRole('button', { name: /^장비 edge-router/ });
@@ -135,6 +210,7 @@ test('moves a logical node with its link and keeps the position when data refres
 
 test('brings logical search results back into view after the operator pans away', async ({ page }) => {
   await page.goto('/?view=topology&topology=logical');
+  await page.getByRole('button', { name: '전체 통신 그래프', exact: true }).click();
   const canvas = page.getByRole('region', { name: '통신 그래프 배치 영역' });
   await page.getByRole('checkbox', { name: '통신선 표시' }).check();
   const area = (await canvas.boundingBox())!;
@@ -156,6 +232,7 @@ test('brings logical search results back into view after the operator pans away'
 
 test('pans a magnified logical map with a trackpad and zooms around the pointer', async ({ page }) => {
   await page.goto('/?view=topology&topology=logical');
+  await page.getByRole('button', { name: '전체 통신 그래프', exact: true }).click();
   const map = page.getByRole('region', { name: '논리적 통신 연결도' });
   const canvas = map.getByRole('region', { name: '통신 그래프 배치 영역' });
   const node = canvas.getByRole('button', { name: /^장비 edge-router/ });
@@ -190,6 +267,7 @@ test.describe('narrow logical graph', () => {
       source: 'combined', fromMs: untilMs - 600000, untilMs, limited: false, records
     }));
     await page.goto('/?view=topology&topology=logical');
+    await page.getByRole('button', { name: '전체 통신 그래프', exact: true }).click();
     const canvas = page.getByRole('region', { name: '통신 그래프 배치 영역' });
     await page.getByRole('checkbox', { name: '통신선 표시' }).check();
     const node = canvas.getByRole('button', { name: /^장비 edge-router/ });

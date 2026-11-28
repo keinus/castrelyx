@@ -9,7 +9,9 @@ export const relationLabels = {
   wireless: 'Wi-Fi 접속', neighbor: 'IPv6 이웃', assigned: '인터페이스 주소', member: 'IP 대역 일치'
 };
 type RelationKind = keyof typeof relationLabels;
-export type StructureRelation = { id: string; a: LogicalNode; b: LogicalNode; kind: RelationKind; evidence: string[] };
+export type NetworkZone = 'wan' | 'lan' | 'wifi' | 'vpn';
+export type InterfacePath = { owner: string; iface: string; zone: NetworkZone; address?: string };
+export type StructureRelation = { id: string; a: LogicalNode; b: LogicalNode; kind: RelationKind; evidence: string[]; path?: InterfacePath };
 type Segment = { node: LogicalNode; router: string; iface: string; tables: Set<string>; prefix: NonNullable<ReturnType<typeof ipPrefix>> };
 type Binding = { router: string; mac: string; address: string; name?: string; iface?: string; kind: 'wireless' | 'neighbor' | 'lease'; evidence: string };
 type Reporter = { uid: string; node: LogicalNode; sections: TopologySections };
@@ -19,11 +21,12 @@ const scopeName = (router: string, iface: string, table?: string) => [router, if
 const timestamp = new Intl.DateTimeFormat('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: 'Asia/Seoul' });
 const at = (date: string) => timestamp.format(Date.parse(date)) + ' KST';
 
-function addRelation(relations: Map<string, StructureRelation>, a: LogicalNode, b: LogicalNode, kind: RelationKind, evidence: string) {
+function addRelation(relations: Map<string, StructureRelation>, a: LogicalNode, b: LogicalNode, kind: RelationKind, evidence: string, path?: InterfacePath) {
   if (a.id === b.id) return;
-  const id = key(kind, a.id, b.id);
+  const id = path && ['hostRoute', 'nextHop', 'routed'].includes(kind)
+    ? key(kind, a.id, b.id, path.iface, path.address ?? '') : key(kind, a.id, b.id);
   const relation = relations.get(id);
-  if (!relation) relations.set(id, { id, a, b, kind, evidence: [evidence] });
+  if (!relation) relations.set(id, { id, a, b, kind, evidence: [evidence], path });
   else if (!relation.evidence.includes(evidence)) relation.evidence.push(evidence);
 }
 
@@ -114,6 +117,18 @@ export function inferLogicalStructure(inventory: NetworkTopology | null | undefi
   const owners = new Map<string, Set<LogicalNode>>();
   const broadcasts = new Map<string, Set<string>>();
   const defaultInterfaces = new Map<string, Set<string>>();
+  const egress = new Map(reporters.map(router => [router.uid, new Set(
+    [router.sections.routes, router.sections.ipv6].flatMap(s => s?.data.routes ?? [])
+      .filter(row => (!row.type || row.type === 'unicast') && row.table !== 'local' && row.table !== '255'
+        && (row.destination === 'default' || Boolean(row.destination && ipPrefix(row.destination)?.width === 0))).map(row => row.interface)
+  )]));
+  function interfacePath(router: Reporter, iface: string, address?: string): InterfacePath {
+    const radio = router.sections.wireless?.data.radios.some(r => r.interface === iface)
+      || router.sections.wireless?.data.stations.some(s => s.interface === iface);
+    const tunnel = /^(?:wg|tun|tap|tailscale|zt)[\w.-]*\d[\w.-]*$/i.test(iface);
+    const zone = radio ? 'wifi' : tunnel ? 'vpn' : egress.get(router.uid)?.has(iface) ? 'wan' : 'lan';
+    return { owner: router.node.id, iface, zone, address };
+  }
   function identify(ip: string, router: string, node: LogicalNode) {
     const values = identities.get(ip) ?? [];
     if (!values.some(v => v.router === router && v.node.id === node.id)) values.push({ router, node });
@@ -135,7 +150,7 @@ export function inferLogicalStructure(inventory: NetworkTopology | null | undefi
     const node = nodes.get(id) ?? { id, label: ssid || name, subtitle: ssid ? name : router.node.label, kind: 'interface' };
     nodes.set(id, node);
     nodes.set(router.node.id, router.node);
-    addRelation(relations, router.node, node, 'interface', evidence);
+    addRelation(relations, router.node, node, 'interface', evidence, interfacePath(router, name));
     return node;
   }
   function direct(router: Reporter, name: string, prefix: Segment['prefix'], table: string, evidence: string) {
@@ -146,7 +161,7 @@ export function inferLogicalStructure(inventory: NetworkTopology | null | undefi
     segments.set(id, segment);
     nodes.set(id, node);
     nodes.set(router.node.id, router.node);
-    addRelation(relations, router.node, node, 'direct', evidence);
+    addRelation(relations, router.node, node, 'direct', evidence, interfacePath(router, name));
   }
 
   const via: { router: Reporter; row: Route; prefix?: Segment['prefix']; evidence: string }[] = [];
@@ -310,7 +325,7 @@ export function inferLogicalStructure(inventory: NetworkTopology | null | undefi
     nodes.set(router.node.id, router.node);
     nodes.set(host.id, host);
     identify(address, router.uid, host);
-    addRelation(relations, router.node, host, 'hostRoute', evidence);
+    addRelation(relations, router.node, host, 'hostRoute', evidence, interfacePath(router, row.interface!, address));
   }
   for (const { router, row, prefix, evidence } of via) {
     const ip = addressKey(row.gateway!);
@@ -328,12 +343,13 @@ export function inferLogicalStructure(inventory: NetworkTopology | null | undefi
     if (!linkLocal(ip)) identify(ip, router.uid, hop);
     const egress = matches(ip, router.uid).filter(s => s.iface === name && (!s.tables.size || s.tables.has(row.table || 'main')));
     const from = egress.length === 1 ? egress[0].node : router.node;
-    addRelation(relations, from, hop, 'nextHop', evidence + (hop === ownerMatch ? ' · 다음 홉과 ' + hop.label + '의 수집 주소 일치' : ''));
+    const path = interfacePath(router, name);
+    addRelation(relations, from, hop, 'nextHop', evidence + (hop === ownerMatch ? ' · 다음 홉과 ' + hop.label + '의 수집 주소 일치' : ''), path);
     if (prefix && prefix.width > 0) {
       const destId = 'routed:' + key(router.uid, row.table || 'main', prefix.cidr);
       const dest: LogicalNode = nodes.get(destId) ?? { id: destId, label: prefix.cidr, subtitle: '경유 목적지 · ' + router.node.label, kind: 'subnet' };
       nodes.set(destId, dest);
-      addRelation(relations, hop, dest, 'routed', evidence);
+      addRelation(relations, hop, dest, 'routed', evidence, path);
     }
   }
   for (const m of memberships) {
@@ -350,6 +366,10 @@ export function inferLogicalStructure(inventory: NetworkTopology | null | undefi
     if (!candidates.length) return false;
     const address = parseAddress(ip)!;
     return candidates.every(s => s.prefix.width <= 30 && s.prefix.base + (1n << s.prefix.shift) - 1n === address.value);
+  }
+  for (const ip of identities.keys()) {
+    const node = resolve(ip).node;
+    if (node && ip !== node.address && (node.kind === 'router' || node.kind === 'device')) (node.aliases ??= []).push(ip);
   }
   return { nodes, relations, notes, resolve, isBroadcast, observers, defaultInterfaces, staleSections };
 }
@@ -374,7 +394,7 @@ export function composeLogicalMap(structure: LogicalStructure, traffic: TrafficG
   let visible = [...nodes.values()];
   let wires = [...relations.values()];
   if (query) {
-    const selected = new Set(visible.filter(n => [n.label, n.address, n.mac, n.subtitle].some(s => s?.toLowerCase().includes(query))).map(n => n.id));
+    const selected = new Set(visible.filter(n => [n.label, n.address, n.mac, n.subtitle, ...(n.aliases ?? [])].some(s => s?.toLowerCase().includes(query))).map(n => n.id));
     const include = new Set([...selected, ...traffic.nodes.map(n => n.id)]);
     for (const r of wires) if (selected.has(r.a.id)) include.add(r.b.id);
     const parents = new Map<string, string[]>();

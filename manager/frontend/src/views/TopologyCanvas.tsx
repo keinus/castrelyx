@@ -41,8 +41,8 @@ function boundingBox(positions: ReadonlyMap<string, Point>, margin: Point): Canv
   return { x: left - margin.x, y: top - margin.y, width: right - left + 2 * margin.x, height: bottom - top + 2 * margin.y };
 }
 
-function fittedCamera(size: Point, bounds: CanvasBounds, anchor?: Point, readableZoom = .75): Camera {
-  const fit = Math.min(1, Math.max(1, size.x - 24) / bounds.width, Math.max(1, size.y - 24) / bounds.height);
+function fittedCamera(size: Point, bounds: CanvasBounds, anchor?: Point, readableZoom = .75, ceiling = 1): Camera {
+  const fit = Math.min(ceiling, Math.max(1, size.x - 24) / bounds.width, Math.max(1, size.y - 24) / bounds.height);
   const center = anchor && fit < readableZoom ? anchor : { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
   const zoom = anchor ? Math.max(readableZoom, fit) : fit;
   return { zoom, x: size.x / 2 - center.x * zoom, y: size.y / 2 - center.y * zoom };
@@ -71,9 +71,10 @@ const arrows: Record<string, Point> = {
   ArrowLeft: { x: -1, y: 0 }, ArrowRight: { x: 1, y: 0 }, ArrowUp: { x: 0, y: -1 }, ArrowDown: { x: 0, y: 1 }
 };
 
-export function TopologyCanvas({ automatic, storageKey, margin, hub, label, frameKey, readableZoom, heading, actions, selection, onClear, children }: {
+export function TopologyCanvas({ automatic, storageKey, margin, hub, label, frameKey, readableZoom, heading, actions, selection, onClear, children, fixedFrame, onFit }: {
   automatic: ReadonlyMap<string, Point>; storageKey: string; margin: Point; hub?: string; label: string; frameKey: string;
   heading?: ReactNode; actions?: ReactNode; selection?: string; onClear?: () => void; readableZoom?: number;
+  fixedFrame?: CanvasBounds; onFit?: () => void;
   children: (scene: CanvasScene) => ReactNode;
 }) {
   const key = 'castrelyx.topology.v1.' + storageKey;
@@ -94,7 +95,7 @@ export function TopologyCanvas({ automatic, storageKey, margin, hub, label, fram
     if (preview && points.has(preview.id)) points.set(preview.id, preview.point);
     return points;
   }, [automatic, saved, preview]);
-  const bounds = useMemo(() => boundingBox(positions, margin), [positions, margin]);
+  const bounds = useMemo(() => fixedFrame ?? boundingBox(positions, margin), [positions, margin, fixedFrame]);
   const anchor = hub ? positions.get(hub) : undefined;
   const moving = Boolean(preview);
   const textScale = Math.max(1, Math.min(1.8, 1 / camera.zoom));
@@ -136,8 +137,8 @@ export function TopologyCanvas({ automatic, storageKey, margin, hub, label, fram
       framing.current = 'initial';
     }
     if (!size.x || !size.y || framing.current === 'manual') return;
-    setCamera(fittedCamera(size, bounds, framing.current === 'initial' ? anchor : undefined, readableZoom));
-  }, [size, bounds, anchor, frameKey, readableZoom]);
+    setCamera(fittedCamera(size, bounds, framing.current === 'initial' ? anchor : undefined, readableZoom, fixedFrame ? maxZoom : 1));
+  }, [size, bounds, anchor, frameKey, readableZoom, fixedFrame]);
 
   useLayoutEffect(() => {
     if (!size.x || !size.y || !view.current) return;
@@ -189,7 +190,7 @@ export function TopologyCanvas({ automatic, storageKey, margin, hub, label, fram
     suppressClick.current = false;
     const button = event.target.closest<HTMLElement>('[data-topology-node]');
     const id = button?.dataset.topologyNode;
-    if (!id && event.target.closest('button, [data-topology-link]')) return;
+    if (fixedFrame && event.target.closest('[role="button"]') || !id && event.target.closest('button, [data-topology-link]')) return;
     const origin = id ? positions.get(id) : camera;
     if (!origin) return;
     gesture.current = { pointer: event.pointerId, start: { x: event.clientX, y: event.clientY }, origin, node: id, moved: false };
@@ -238,6 +239,7 @@ export function TopologyCanvas({ automatic, storageKey, margin, hub, label, fram
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     const button = (event.target as HTMLElement).closest<HTMLElement>('[data-topology-node]');
     const id = button?.dataset.topologyNode;
+    if (id && fixedFrame) return;
     const direction = arrows[event.key];
     if (direction && (id || event.target === event.currentTarget)) {
       event.preventDefault();
@@ -259,7 +261,7 @@ export function TopologyCanvas({ automatic, storageKey, margin, hub, label, fram
   return <>
     <div className="topology-canvas-tools">
       {heading}
-      <span className="topology-gesture-hint" title="노드에 초점을 두고 방향키로 이동할 수 있습니다. Shift와 함께 누르면 더 멀리 이동합니다.">노드 끌기 · 빈 곳을 끌어 화면 이동</span>
+      {!fixedFrame && <span className="topology-gesture-hint" title="노드에 초점을 두고 방향키로 이동할 수 있습니다. Shift와 함께 누르면 더 멀리 이동합니다.">노드 끌기 · 빈 곳을 끌어 화면 이동</span>}
       <div className="topology-canvas-actions" role="group" aria-label="그래프 보기 설정">
         {actions}
         <Button type="button" variant="outline" size="icon" aria-label="축소" disabled={camera.zoom <= minZoom} onClick={() => zoomTo(camera.zoom / zoomStep)}><Minus /></Button>
@@ -267,11 +269,12 @@ export function TopologyCanvas({ automatic, storageKey, margin, hub, label, fram
         <Button type="button" variant="outline" size="icon" aria-label="확대" disabled={camera.zoom >= maxZoom} onClick={() => zoomTo(camera.zoom * zoomStep)}><Plus /></Button>
         <Button type="button" variant="outline" size="sm" onClick={() => {
           framing.current = 'fit';
-          setCamera(fittedCamera(size, bounds));
+          onFit?.();
+          setCamera(fittedCamera(size, bounds, undefined, undefined, fixedFrame ? maxZoom : 1));
           view.current?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         }}><Maximize2 />전체 맞춤</Button>
-        <Button type="button" variant="ghost" size="sm" aria-label="배치 초기화" title="배치 초기화" disabled={!saved.size}
-          onClick={() => { framing.current = 'initial'; save(new Map()); }}><RotateCcw /><span className="topology-control-caption">배치 초기화</span></Button>
+        {!fixedFrame && <Button type="button" variant="ghost" size="sm" aria-label="배치 초기화" title="배치 초기화" disabled={!saved.size}
+          onClick={() => { framing.current = 'initial'; save(new Map()); }}><RotateCcw /><span className="topology-control-caption">배치 초기화</span></Button>}
       </div>
     </div>
     <div className={'topology-canvas-viewport' + (panning || preview ? ' is-dragging' : '') + (camera.zoom < .42 ? ' is-overview' : '')} role="region" aria-label={label}

@@ -44,6 +44,7 @@ export type LogicalNode = {
   label: string;
   address?: string;
   mac?: string;
+  aliases?: string[];
   asset?: Asset;
   subtitle?: string;
   kind: 'device' | 'external' | 'group' | 'wan' | 'router' | 'subnet' | 'interface' | 'gateway';
@@ -183,7 +184,7 @@ export function buildLogicalGraph(data: LogicalTopology, assets: Asset[], query:
       groupRecords++;
       if (!includeGroups) continue;
     }
-    if (query && ![from.label, to.label, from.mac, to.mac, record.sourceIp, record.destinationIp, record.originalDestinationIp, record.protocol,
+    if (query && ![from.label, to.label, from.mac, to.mac, ...(from.aliases ?? []), ...(to.aliases ?? []), record.sourceIp, record.destinationIp, record.originalDestinationIp, record.protocol,
       record.sourcePort?.toString(), record.destinationPort?.toString()].some(value => value?.toLowerCase().includes(query))) continue;
     const id = JSON.stringify([from.id, to.id]);
     for (const [node, ip] of [[from, record.sourceIp], [to, record.destinationIp]] as const) {
