@@ -10,7 +10,15 @@ import org.springframework.stereotype.Component;
 @Component
 public class PriorityHuntNovelTelemetry {
   public record Snapshot(List<Map<String,Object>> flows, boolean limited, Instant lastRouterAt, boolean historyMissing,
-                         long scanned, long sensorNotices, long excludedLocal, Map<String,Instant> sources) {
+                         long scanned, long sensorNotices, long excludedLocal, Map<String,Instant> sources,
+                         Set<String> missingHistorySources) {
+    public Snapshot {
+      missingHistorySources = Set.copyOf(missingHistorySources);
+    }
+    public Snapshot(List<Map<String,Object>> flows, boolean limited, Instant lastRouterAt, boolean historyMissing,
+                    long scanned, long sensorNotices, long excludedLocal, Map<String,Instant> sources) {
+      this(flows,limited,lastRouterAt,historyMissing,scanned,sensorNotices,excludedLocal,sources,Set.of());
+    }
     public Snapshot(List<Map<String,Object>> flows, boolean limited, Instant lastRouterAt, boolean historyMissing) {
       this(flows,limited,lastRouterAt,historyMissing,flows.size(),0,0,Map.of());
     }
@@ -96,7 +104,7 @@ public class PriorityHuntNovelTelemetry {
     final String id = physical ? "raw.hunt2_id" : HuntReadModel.identity("raw");
     final String stored = physical ? "raw.hunt2_stored_at" : HuntReadModel.STORED_AT;
     final String request = "hunt-" + UUID.randomUUID();
-    boolean limited, historyMissing;
+    boolean limited;
     final Set<Pair> incomplete = new HashSet<>();
 
     Window(Instant from, Instant until, Instant asOf) {
@@ -137,12 +145,16 @@ public class PriorityHuntNovelTelemetry {
         return new Snapshot(List.of(),limited,null,false,scanned,health,local,Map.copyOf(sources));
       var warned = count(coverage,"security_notices") == 0 ? Map.<Pair,Map<Parent,Warning>>of() : anchors();
       var candidates = discover(warned);
+      var missingHistorySources = new HashSet<String>();
       if (!candidates.isEmpty()) {
         var previous = history(candidates.keySet());
         candidates.entrySet().removeIf(entry -> {
           var pair = entry.getKey();
           var source = previous.get(new Source(pair.sensor,pair.src));
-          if (source == null || source.days < MIN_DAYS) { historyMissing = true; return true; }
+          if (source == null || source.days < MIN_DAYS) {
+            missingHistorySources.add(pair.sensor);
+            return true;
+          }
           return source.destinations.contains(pair.dst);
         });
       }
@@ -157,7 +169,8 @@ public class PriorityHuntNovelTelemetry {
       }
       var result = new ArrayList<Map<String,Object>>();
       groups.values().forEach(result::addAll);
-      return new Snapshot(List.copyOf(result),limited,lastRouter,historyMissing,scanned,health,local,Map.copyOf(sources));
+      return new Snapshot(List.copyOf(result),limited,lastRouter,!missingHistorySources.isEmpty(),scanned,health,local,
+          Map.copyOf(sources),missingHistorySources);
     }
 
     private Map<Pair,Map<Parent,Warning>> anchors() {

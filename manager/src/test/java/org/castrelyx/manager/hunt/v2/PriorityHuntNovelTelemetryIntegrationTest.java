@@ -159,6 +159,28 @@ class PriorityHuntNovelTelemetryIntegrationTest {
     }
   }
 
+  @Test void missingHistoryIdentifiesOnlyFreshRoutersWithoutThreeBaselineDays() throws Exception {
+    history("ready-edge",SRC,OTHER,1,2,3);
+    history("new-edge",SRC,OTHER,1,2);
+    for (var sensor : List.of("ready-edge","new-edge"))
+      for (int i=0;i<20;i++) wire(from.plusSeconds(i*30L),sensor,SRC,DST,"wire-"+i,443,"SF");
+    flush();
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var both = reader.read(from,until,until);
+      assertThat(both.sources()).containsOnlyKeys("ready-edge","new-edge");
+      assertThat(both.historyMissing()).isTrue();
+      assertThat(both.missingHistorySources()).containsExactly("new-edge");
+      assertThat(both.flows()).hasSize(20).allMatch(row -> row.get("source_id").equals("ready-edge"));
+      var ready = reader.read(from,until,until,"SECURITY_ROUTER:ready-edge");
+      assertThat(ready.historyMissing()).isFalse();
+      assertThat(ready.missingHistorySources()).isEmpty();
+      var missing = reader.read(from,until,until,"SECURITY_ROUTER:new-edge");
+      assertThat(missing.historyMissing()).isTrue();
+      assertThat(missing.missingHistorySources()).containsExactly("new-edge");
+    }
+  }
+
   @Test void captureLossWithNoWireStillSurfacesAsSensorCoverage() throws Exception {
     var seen = until.minusSeconds(15);
     for (int i = 0; i < 2; i++)
