@@ -73,11 +73,10 @@ public class PriorityHuntTelemetry {
   public PriorityHunt.Telemetry readActivity(Instant from, Instant until, Instant asOf) {
     validateWindow(from, until, asOf);
     var window = new Window(from, until, asOf);
-    // Positive anchor events precede bounded reads of high-volume Sysmon traffic.
+    // A failure burst starts the follow-up even when no successful login has arrived.
     // The same host can have multiple collectors; keep their input streams independent.
     String anchors = "SELECT raw.asset_uid,raw.source_id FROM " + window.table + " AS raw WHERE "
-        + window.range + " AND " + AGENT + " AND " + LOGINS + " GROUP BY raw.asset_uid,raw.source_id"
-        + " HAVING countIf(" + FAILURE + ")>0 AND countIf(raw.event_type='auth.login.success')>0";
+        + window.range + " AND " + AGENT + " AND " + FAILURE + " GROUP BY raw.asset_uid,raw.source_id HAVING count()>=5";
     String candidates = AGENT + " AND " + ACTIVITY + " AND (raw.asset_uid,raw.source_id) IN (" + anchors + ")";
     return window.read(Lane.ACTIVITY, candidates, Set.of());
   }

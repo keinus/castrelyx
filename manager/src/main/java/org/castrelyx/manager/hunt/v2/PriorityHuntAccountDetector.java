@@ -16,22 +16,41 @@ public final class PriorityHuntAccountDetector {
   private static final Duration CHAIN_WINDOW = Duration.ofMinutes(30);
   private static final Set<String> FAILURES = Set.of("auth.login.failure", "pam.authentication.failure");
   private static final Set<String> PRIVILEGES = Set.of("auth.privilege.assigned", "auth.privilege.sudo");
+  private static final String LOGIN = "auth.login.success";
+  private static final String ASSIGNED = "auth.privilege.assigned";
+  private static final String SUDO = "auth.privilege.sudo";
   private static final String MEMBERSHIP = "account.privilege.add";
   private static final Pattern DOMAIN_SID = Pattern.compile("S-1-5-21-(?:[0-9]{1,10}-){3}[0-9]{1,10}");
   private static final Set<String> GENERIC_ACCOUNTS = Set.of("unknown", "null", "none", "anonymous",
       "system", "local service", "network service", "nobody",
       "shared", "daemon", "systemd", "n/a", "anonymous logon");
-  private static final Set<String> RESTRICTED_ACCOUNTS = Set.of("guest", "administrator", "root");
   private static final Pattern NAME = Pattern.compile("[\\p{L}\\p{N}_@.-]{1,96}");
   private static final Pattern GUID = Pattern.compile("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}");
+  private static final Pattern HEX_LUID = Pattern.compile("0x[0-9a-f]{1,16}");
+  private static final Pattern DECIMAL_ID = Pattern.compile("[0-9]{1,20}");
   private static final Comparator<Event> ORDER = Comparator.comparing(Event::at).thenComparing(Event::id);
 
   private record Scope(String source, String asset) {}
   private record Event(String id, String kind, Instant at, String principal, String session,
                        String guid, Map<String,Object> row) {}
-  private record Login(List<Event> failures, Event event) {}
-  private record Chain(Login login, Event privilege) {}
-  private record Completion(Chain chain, Event network, Event process, boolean direct) {}
+  private record Connection(Event network, Event process, Event privilege, Event session, boolean direct, boolean verified) {}
+
+  private static final class Episode {
+    final List<Event> failures;
+    final Instant deadline;
+    final Map<String,Event> newSessions = new LinkedHashMap<>();
+    final Map<String,Event> sudoProcesses = new HashMap<>();
+    Event login, assigned, addition, sudo;
+    Connection connection;
+
+    Episode(List<Event> failures) {
+      this.failures = new ArrayList<>(failures);
+      this.deadline = failures.getFirst().at.plus(CHAIN_WINDOW);
+    }
+    boolean followingLogin(Event event) {
+      return login != null && event.at.isAfter(login.at) && !event.at.isAfter(deadline);
+    }
+  }
 
   public static List<PriorityHunt.Match> correlate(List<Map<String,Object>> rows, List<Asset> assets,
       List<PriorityHunt.Binding> bindings, Instant asOf) {
@@ -44,19 +63,17 @@ public final class PriorityHuntAccountDetector {
     for (var row : rows) {
       if (!"AGENT".equals(row.get("source_type"))) continue;
       String source = value(row, "source_id"), uid = value(row, "observed_asset_uid");
-      if (source.isEmpty() || uid.isEmpty() || !inventory.containsKey(uid)) continue;
+      if (source.isEmpty() || uid.isEmpty()) continue;
       var event = parse(row, asOf);
       if (event == null) continue;
-      var owners = bindingsBySource.getOrDefault(source, List.of()).stream()
-          .filter(binding -> binding.applies(event.at)).map(PriorityHunt.Binding::assetUid).distinct().toList();
-      if (owners.size() != 1 || !uid.equals(owners.getFirst())) continue;
       groups.computeIfAbsent(new Scope(source, uid), ignored -> new ArrayList<>()).add(event);
     }
     var matches = new ArrayList<PriorityHunt.Match>();
     for (var entry : groups.entrySet()) {
       var scope = entry.getKey();
-      for (var completion : sequences(entry.getValue()))
-        matches.add(match(scope, inventory.get(scope.asset), completion));
+      var sourceBindings = bindingsBySource.getOrDefault(scope.source, List.of());
+      for (var episode : sequences(entry.getValue()))
+        matches.add(match(scope, inventory.get(scope.asset), sourceBindings, episode, asOf));
     }
     matches.sort(Comparator.comparing(PriorityHunt.Match::lastSeenAt).reversed().thenComparing(PriorityHunt.Match::groupKey));
     return List.copyOf(matches);
@@ -68,14 +85,15 @@ public final class PriorityHuntAccountDetector {
     Instant at = instant(value(row, "at"));
     if (id.isEmpty() || at == null || at.isAfter(asOf)) return null;
     String code = value(row,"event_code");
-    if (Set.of("4624","4625","4672").contains(code) && !windowsAudit(row)) return null;
     boolean network = kind.equals("process.network");
     if (network) {
       if (!outgoing(row)) return null;
     } else if (FAILURES.contains(kind)) {
-      if (!outcome.isEmpty() && !outcome.equals("failure")) return null;
-    } else if (kind.equals("auth.login.success")) {
-      if (!outcome.isEmpty() && !outcome.equals("success")) return null;
+      if (!outcome.isEmpty() && !outcome.equals("failure")
+          || !code.isEmpty() && (!code.equals("4625") || !windowsAudit(row))) return null;
+    } else if (kind.equals(LOGIN)) {
+      if (!outcome.isEmpty() && !outcome.equals("success") || explicitAuditFailure(row)
+          || !code.isEmpty() && (!code.equals("4624") || !windowsAudit(row))) return null;
     } else if (kind.equals(MEMBERSHIP)) {
       if (!auditedPrivilegedAddition(row, outcome)) return null;
     } else if (PRIVILEGES.contains(kind)) {
@@ -86,12 +104,24 @@ public final class PriorityHuntAccountDetector {
     } else if (!kind.equals("process.start")) return null;
     String principal = principal(row, kind.equals("auth.privilege.sudo") ? value(row,"sudo_caller") : value(row,"actor"));
     // A named but unusable account cannot be recast as anonymous host context.
-    if (!kind.equals(MEMBERSHIP) && principal.isEmpty() && (!network || !value(row, "actor").isEmpty())) return null;
-    String session = value(row, "session_id").toLowerCase(Locale.ROOT);
-    if (session.matches("(?:0x)?0+|[-?]|unknown|null|\\{?0{8}(?:-0{4}){3}-0{12}\\}?")) session = "";
+    if (!kind.equals(MEMBERSHIP) && principal.isEmpty()
+        && (!(network || kind.equals("process.start")) || !value(row, "actor").isEmpty())) return null;
+    String session = sessionId(value(row,"session_id"), !code.isEmpty() && windowsAudit(row));
     String guid = value(row, "process_guid").replace("{", "").replace("}", "").toLowerCase(Locale.ROOT);
     if (!GUID.matcher(guid).matches() || guid.replace("-", "").matches("0+")) guid = "";
     return new Event(id, kind, at, principal, session, guid, row);
+  }
+
+  private static String sessionId(String value, boolean windowsAudit) {
+    String id = value.toLowerCase(Locale.ROOT);
+    if (HEX_LUID.matcher(id).matches()) id = Long.toUnsignedString(Long.parseUnsignedLong(id.substring(2),16));
+    else if (DECIMAL_ID.matcher(id).matches()) {
+      try { id = Long.toUnsignedString(Long.parseUnsignedLong(id)); }
+      catch (NumberFormatException ignored) { return ""; }
+    } else if (windowsAudit || id.startsWith("0x")) return "";
+    if (Set.of("", "0", "-", "?", "unknown", "null", "unset").contains(id)
+        || !windowsAudit && id.equals("4294967295") || id.matches("\\{?0{8}(?:-0{4}){3}-0{12}\\}?")) return "";
+    return id;
   }
 
   private static boolean auditedPrivilegedAddition(Map<String,Object> row, String outcome) {
@@ -118,14 +148,6 @@ public final class PriorityHuntAccountDetector {
     return provider.isEmpty() ? channel.equalsIgnoreCase("Security")
         : provider.equalsIgnoreCase("Microsoft-Windows-Security-Auditing")
             && (channel.isEmpty() || channel.equalsIgnoreCase("Security"));
-  }
-
-  private static boolean affects(Login login, Event privilege) {
-    // Group-change Subject* fields identify the administrator performing the change.
-    if (privilege.kind.equals(MEMBERSHIP))
-      return windowsAudit(login.event.row) && value(login.event.row,"event_code").equals("4624")
-          && value(login.event.row,"auth_target_sid").equals(value(privilege.row,"member_sid"));
-    return login.event.principal.equals(privilege.principal) && compatible(login.event.session,privilege.session);
   }
 
   private static String principal(Map<String,Object> row, String actor) {
@@ -163,137 +185,250 @@ public final class PriorityHuntAccountDetector {
     return connected && outbound(row,src);
   }
 
-  private static List<Completion> sequences(List<Event> events) {
+  private static List<Episode> sequences(List<Event> events) {
     events.sort(ORDER);
     var seen = new HashSet<String>();
-    var failures = new HashMap<String,List<Event>>();
-    var logins = new ArrayList<Login>();
-    var chains = new ArrayList<Chain>();
+    var distinctFailures = new HashSet<List<String>>();
+    var pending = new HashMap<String,ArrayDeque<Event>>();
+    var lastByPrincipal = new HashMap<String,Episode>();
+    var episodes = new ArrayList<Episode>();
     var starts = new HashMap<String,List<Event>>();
-    var completed = new LinkedHashMap<Login,Completion>();
-    var failureObservations = new HashSet<List<String>>();
-    for (var e : events) {
-      if (!seen.add(e.id)) continue;
-      if (FAILURES.contains(e.kind)) {
-        // Distinct envelopes carrying the same failed attempt must not inflate the threshold.
-        if (failureObservations.add(List.of(e.at.toString(),e.principal,e.session,value(e.row,"src_ip"))))
-          failures.computeIfAbsent(e.principal, ignored -> new ArrayList<>()).add(e);
-      } else if (e.kind.equals("auth.login.success")) {
-        var prior = failures.get(e.principal);
-        if (prior != null) {
-          var burst = failureBurst(prior, e);
-          if (!burst.isEmpty()) logins.add(new Login(burst, e));
-          // A successful login from another address or session must not consume these attempts.
-          prior.removeIf(failure -> failure.at.isBefore(e.at) && compatible(failure.session,e.session)
-              && compatible(value(failure.row,"src_ip"),value(e.row,"src_ip")));
+    for (var event : events) {
+      if (seen.add(event.id) && event.kind.equals("process.start") && !event.guid.isEmpty())
+        starts.computeIfAbsent(event.guid, ignored -> new ArrayList<>()).add(event);
+    }
+    seen.clear();
+    var seenWindowsSessions = new HashSet<String>();
+    for (var event : events) {
+      if (!seen.add(event.id)) continue;
+      if (FAILURES.contains(event.kind)) {
+        String nativeId = value(event.row,"native_event_id");
+        var observation = nativeId.isEmpty() ? List.of(event.at.toString(),event.principal,event.session,value(event.row,"src_ip"))
+            : List.of(nativeId);
+        if (!distinctFailures.add(observation)) continue;
+        var attempts = pending.computeIfAbsent(event.principal, ignored -> new ArrayDeque<>());
+        while (!attempts.isEmpty() && event.at.isAfter(attempts.getFirst().at.plus(FAILURE_WINDOW))) attempts.removeFirst();
+        if (attempts.size() == 5) attempts.removeFirst();
+        attempts.addLast(event);
+        var prior = lastByPrincipal.get(event.principal);
+        if (attempts.size() == 5 && (prior == null || prior.login != null || event.at.isAfter(prior.deadline))) {
+          var episode = new Episode(List.copyOf(attempts));
+          episodes.add(episode);
+          lastByPrincipal.put(event.principal,episode);
+          attempts.clear();
+        } else if (prior != null && prior.login == null && !event.at.isAfter(prior.deadline)) prior.failures.add(event);
+      } else if (event.kind.equals(LOGIN)) {
+        var episode = lastByPrincipal.get(event.principal);
+        boolean newSession = !event.session.isEmpty() && value(event.row,"event_code").equals("4624")
+            && seenWindowsSessions.add(event.session);
+        if (episode != null && episode.login == null && !event.at.isAfter(episode.deadline)
+            && episode.failures.get(4).at.isBefore(event.at)
+            && episode.failures.stream().anyMatch(failure -> sameOrigin(failure,event))) {
+          episode.login = event;
         }
-      } else if (PRIVILEGES.contains(e.kind) || e.kind.equals(MEMBERSHIP)) {
-        var eligible = logins.stream().filter(login -> within(login,e) && login.event.at.isBefore(e.at)
-            && affects(login,e)).toList();
-        if (eligible.size() == 1) chains.add(new Chain(eligible.getFirst(), e));
-      } else if (e.kind.equals("process.start")) {
-        if (!e.guid.isEmpty()) starts.computeIfAbsent(e.guid, ignored -> new ArrayList<>()).add(e);
-      } else {
-        var options = new LinkedHashMap<Login,Completion>();
-        for (var chain : chains) {
-          var option = complete(chain, e, starts.getOrDefault(e.guid, List.of()));
-          if (option != null) options.merge(chain.login, option, PriorityHuntAccountDetector::stronger);
+        if (newSession) {
+          for (var candidate : episodes) {
+            if (candidate.followingLogin(event) && candidate.addition != null && candidate.addition.at.isBefore(event.at)
+                && !candidate.login.session.isEmpty() && !candidate.login.session.equals(event.session)
+                && candidate.login.principal.equals(event.principal)
+                && value(candidate.addition.row,"member_sid").equals(value(event.row,"auth_target_sid")))
+              candidate.newSessions.put(event.session,event);
+          }
         }
-        var direct = options.values().stream().filter(Completion::direct).toList();
-        Completion chosen = direct.size() == 1 ? direct.getFirst()
-            : options.size() == 1 ? options.values().iterator().next() : null;
-        if (chosen != null) completed.merge(chosen.chain.login, chosen, PriorityHuntAccountDetector::stronger);
+        var attempts = pending.get(event.principal);
+        if (attempts != null) attempts.removeIf(failure -> failure.at.isBefore(event.at) && sameOrigin(failure,event));
+      } else if (PRIVILEGES.contains(event.kind) || event.kind.equals(MEMBERSHIP)) {
+        var eligible = episodes.stream().filter(episode -> episode.followingLogin(event) && affects(episode.login,event)).toList();
+        if (eligible.size() != 1) continue;
+        var episode = eligible.getFirst();
+        switch (event.kind) {
+          case MEMBERSHIP -> { if (episode.addition == null) episode.addition = event; }
+          case ASSIGNED -> { if (episode.assigned == null) episode.assigned = event; }
+          case SUDO -> {
+            if (episode.sudo == null || episode.sudo.session.isEmpty() && !event.session.isEmpty()) episode.sudo = event;
+            if (!event.guid.isEmpty()) episode.sudoProcesses.putIfAbsent(event.guid,event);
+          }
+        }
+      } else if (event.kind.equals("process.network")) {
+        connect(episodes,event,starts.getOrDefault(event.guid,List.of()));
       }
     }
-    return List.copyOf(completed.values());
-  }
-
-  private static Completion stronger(Completion first, Completion later) {
-    if (first.direct != later.direct) return later.direct ? later : first;
-    // Preserve a verified change of group membership when a routine 4672 also describes this logon.
-    return !first.chain.privilege.kind.equals(MEMBERSHIP) && later.chain.privilege.kind.equals(MEMBERSHIP) ? later : first;
+    return episodes;
   }
 
   private static boolean compatible(String a, String b) {
     return a.isEmpty() || b.isEmpty() || a.equals(b);
   }
 
-  private static boolean within(Login login, Event event) {
-    return !event.at.isAfter(login.failures.getFirst().at.plus(CHAIN_WINDOW));
+  private static boolean sameOrigin(Event failure, Event login) {
+    return compatible(failure.session,login.session) && compatible(value(failure.row,"src_ip"),value(login.row,"src_ip"));
   }
 
-  private static List<Event> failureBurst(List<Event> failures, Event login) {
-    var prior = failures.stream().filter(e -> e.at.isBefore(login.at)
-        && !e.at.isBefore(login.at.minus(CHAIN_WINDOW)) && compatible(e.session, login.session)
-        && compatible(value(e.row,"src_ip"),value(login.row,"src_ip"))).toList();
-    for (int end = prior.size(); end >= 5; end--) {
-      var burst = prior.subList(end - 5, end);
-      if (!burst.getLast().at.isAfter(burst.getFirst().at.plus(FAILURE_WINDOW))) return List.copyOf(burst);
+  private static boolean affects(Event login, Event privilege) {
+    // The change's Subject* fields identify the administrator. MemberSid identifies the affected account.
+    boolean windows = value(login.row,"event_code").equals("4624");
+    if (privilege.kind.equals(MEMBERSHIP))
+      return windows && value(login.row,"auth_target_sid").equals(value(privilege.row,"member_sid"));
+    return (privilege.kind.equals(ASSIGNED) == windows) && login.principal.equals(privilege.principal)
+        && compatible(login.session,privilege.session);
+  }
+
+  private static void connect(List<Episode> episodes, Event network, List<Event> starts) {
+    if (starts.size() > 1) return;
+    Event start = starts.isEmpty() ? null : starts.getFirst();
+    if (start != null && (!start.at.isBefore(network.at) || !compatible(start.session,network.session))) return;
+    var options = new LinkedHashMap<Episode,Connection>();
+    for (var episode : episodes) {
+      if (!episode.followingLogin(network)) continue;
+      var option = connection(episode,network,start);
+      if (option != null) options.put(episode,option);
     }
-    return List.of();
+    var verified = options.entrySet().stream().filter(e -> e.getValue().verified).toList();
+    var direct = options.entrySet().stream().filter(e -> e.getValue().direct).toList();
+    var strongest = !verified.isEmpty() ? verified : !direct.isEmpty() ? direct : List.copyOf(options.entrySet());
+    if (strongest.size() != 1) return;
+    var chosen = strongest.getFirst();
+    var episode = chosen.getKey();
+    var next = chosen.getValue();
+    var previous = episode.connection;
+    if (previous == null || next.verified && !previous.verified || next.direct && !previous.direct
+        || !previous.verified && previous.privilege == null && next.privilege != null) episode.connection = next;
   }
 
-  private static Completion complete(Chain chain, Event network, List<Event> starts) {
-    var login = chain.login.event;
-    boolean membership = chain.privilege.kind.equals(MEMBERSHIP);
-    String recipientSession = membership ? "" : chain.privilege.session;
-    if (!chain.privilege.at.isBefore(network.at) || !within(chain.login,network)
-        || !compatible(login.principal,network.principal)
-        || !compatible(login.session,network.session) || !compatible(recipientSession,network.session)) return null;
-    boolean sameSession = !login.session.isEmpty() && (membership || login.session.equals(recipientSession));
-    boolean direct = sameSession && login.session.equals(network.session);
-    Event bridge = null;
-    if (!starts.isEmpty()) {
-      // A stable process GUID has one start on this source. Conflicting starts cannot prove the session.
-      if (starts.size() != 1) return null;
-      var start = starts.getFirst();
-      if (!start.at.isBefore(network.at) || !compatible(start.principal, login.principal)
-          || !compatible(start.session,login.session) || !compatible(start.session,recipientSession)) return null;
-      if (!direct && sameSession && !start.at.isBefore(login.at) && start.session.equals(login.session)) {
-        bridge = start;
-        direct = true;
+  private static Connection connection(Episode episode, Event network, Event start) {
+    Event login = episode.login;
+    String observed = !network.session.isEmpty() ? network.session : start != null ? start.session : "";
+    Event renewal = episode.newSessions.get(observed);
+    Event sudo = episode.sudoProcesses.getOrDefault(network.guid,episode.sudo);
+    Event privilege = episode.addition != null ? episode.addition : sudo != null ? sudo : episode.assigned;
+    Event session = renewal != null ? renewal : login;
+    if (!compatible(session.session,observed) || privilege != null && !privilege.at.isBefore(network.at)) return null;
+    Event bridge = network.session.isEmpty() ? start : null;
+    boolean direct = !observed.isEmpty() && observed.equals(session.session)
+        && (bridge == null || !bridge.at.isBefore(session.at));
+    boolean sudoProcess = sudo != null && start != null && !sudo.guid.isEmpty() && sudo.guid.equals(start.guid)
+        && !login.session.isEmpty() && login.session.equals(start.session)
+        && !start.at.isBefore(login.at) && !start.at.isAfter(sudo.at);
+    boolean viaSudo = sudo != null && (sudoProcess || !login.session.isEmpty() && login.session.equals(sudo.session));
+    boolean verified = direct && (renewal != null || viaSudo)
+        && (sudoProcess || bridge == null || !bridge.at.isBefore(privilege.at));
+    // A process running under sudo may report its effective user as root. The verified session must independently match.
+    if (!sameProcessAccount(network,login,verified && viaSudo)
+        || start != null && !sameProcessAccount(start,login,verified && viaSudo)) return null;
+    if (episode.addition != null && renewal == null) direct = false;
+    return new Connection(network,sudoProcess ? start : bridge != null && direct ? bridge : null,privilege,renewal,direct,verified);
+  }
+
+  private static boolean sameProcessAccount(Event process, Event login, boolean runsAsRoot) {
+    return compatible(process.principal,login.principal) || runsAsRoot && process.principal.equals("root");
+  }
+
+  private static PriorityHunt.Match match(Scope scope, Asset asset, List<PriorityHunt.Binding> bindings,
+                                          Episode episode, Instant asOf) {
+    var evidence = new ArrayList<PriorityHunt.Evidence>();
+    var reasons = new ArrayList<String>();
+    var gaps = new ArrayList<String>();
+    var anchor = episode.failures.getFirst();
+    for (var failure : episode.failures) evidence.add(proof(scope,failure,"로그인 인증 실패","DIRECT"));
+    reasons.add("같은 Agent·자산·계정에서 10분 이내에 서로 다른 인증 실패 5건을 확인했습니다.");
+    var login = episode.login;
+    var link = episode.connection;
+    if (login != null) {
+      evidence.add(proof(scope,login,"같은 계정의 로그인 성공","DIRECT"));
+      reasons.add("첫 실패 후 30분 안에 같은 계정의 로그인 성공을 확인했습니다.");
+      if (episode.assigned != null) {
+        boolean same = !login.session.isEmpty() && login.session.equals(episode.assigned.session);
+        evidence.add(proof(scope,episode.assigned,"로그인 시 특수 권한 할당 (Windows 4672)",same ? "DIRECT" : "CONTEXT"));
+      }
+      if (episode.sudo != null) {
+        Event sudo = link != null && link.verified && link.privilege.kind.equals(SUDO) ? link.privilege : episode.sudo;
+        boolean same = !login.session.isEmpty() && login.session.equals(sudo.session) || link != null && link.verified;
+        evidence.add(proof(scope,sudo,"호출 계정이 root로 sudo 실행",same ? "DIRECT" : "CONTEXT"));
+        if (!same) gaps.add("sudo 실행을 로그인 세션에 직접 연결할 식별자가 부족합니다.");
+      }
+      if (episode.addition != null) {
+        evidence.add(proof(scope,episode.addition,"로그인 계정 SID의 관리자 그룹 변경 (Windows "
+            + value(episode.addition.row,"event_code") + " · " + value(episode.addition.row,"group_sid") + ")","DIRECT"));
+        Event renewed = link != null && link.session != null ? link.session : episode.newSessions.values().stream().findFirst().orElse(null);
+        if (renewed == null) gaps.add("그룹 변경 이후 같은 SID로 만든 새 로그인 세션을 확인하지 못했습니다.");
+        else evidence.add(proof(scope,renewed,"그룹 변경 후 동일 SID의 새 로그인 세션 생성","DIRECT"));
+      }
+      if (episode.addition == null && episode.sudo == null) {
+        if (episode.assigned != null) gaps.add("4672는 로그인 때 할당한 권한입니다. 관리자 그룹 변경 또는 권한 실행 근거가 부족합니다.");
+        else gaps.add("성공한 권한 실행 또는 관리자 그룹 변경 근거가 부족합니다.");
+      }
+      if (link == null) gaps.add("계정에 연결되는 외부 프로세스 통신 근거가 부족합니다.");
+      else {
+        if (link.process != null) evidence.add(proof(scope,link.process,"로그인 세션과 외부 연결의 프로세스 GUID 일치","DIRECT"));
+        evidence.add(proof(scope,link.network,"외부 연결 · " + value(link.network.row,"dst_ip") + " ["
+            + port(link.network.row.get("dst_port")) + "]",link.direct ? "DIRECT" : "CONTEXT"));
+        if (!link.verified) gaps.add("외부 프로세스 통신을 권한 행사 이후의 세션에 직접 연결할 근거가 부족합니다.");
       }
     }
-    String account = login.principal.substring(login.principal.lastIndexOf('\\') + 1).toLowerCase(Locale.ROOT);
-    if (RESTRICTED_ACCOUNTS.contains(account) && !(membership && direct)) return null;
-    return new Completion(chain,network,bridge,direct);
+    evidence.sort(Comparator.comparing(PriorityHunt.Evidence::at).thenComparing(PriorityHunt.Evidence::id));
+    var owners = new TreeSet<String>();
+    boolean bound = asset != null;
+    for (var item : evidence) {
+      var atEvent = bindings.stream().filter(binding -> binding.applies(item.at())).map(PriorityHunt.Binding::assetUid).distinct().toList();
+      owners.addAll(atEvent);
+      bound &= atEvent.size() == 1 && scope.asset.equals(atEvent.getFirst());
+    }
+    boolean conflict = owners.stream().anyMatch(owner -> !scope.asset.equals(owner));
+    if (conflict) {
+      owners.add(scope.asset);
+      gaps.add(PriorityHuntCorrelator.ATTRIBUTION_CONFLICT);
+    } else if (!bound) gaps.add("관측 당시의 Agent와 자산 연결 이력을 모두 확인하지 못했습니다.");
+    boolean strong = bound && link != null && link.verified;
+    if (strong) reasons.add(link.session != null
+        ? "관리자 그룹 변경 후 생성된 새 로그인 세션과 외부 프로세스 통신을 직접 연결하고 당시 자산을 확인했습니다."
+        : "root sudo 실행과 외부 프로세스 통신을 세션 또는 프로세스 식별자로 직접 연결하고 당시 자산을 확인했습니다.");
+    else if (asOf.isBefore(episode.deadline)) reasons.add("후속 추적 중 · 관측 종료 예정 " + episode.deadline);
+    else reasons.add("후속 추적 종료 · " + (login == null && bound ? "확인한 범위에서 추가 근거 없음" : "필수 자료 부족")
+        + " (" + anchor.at + " ~ " + episode.deadline + ")");
+    var ids = evidence.stream().map(e -> eventFlowId("AGENT",e.kind(),e.source(),e.id(),e.at(),scope.asset)).toList();
+    String key = groupKey(scope.source,scope.asset,anchor.principal,anchor.id,anchor.at);
+    String title = login == null ? "같은 계정의 반복 인증 실패" : "반복 인증 실패 후 로그인 성공";
+    if (strong) title = link.session != null ? "관리자 그룹 변경 후 새 로그인 세션의 외부 통신" : "root sudo 실행 후 외부 프로세스 통신";
+    return new PriorityHunt.Match(key, title,
+        bound ? scope.asset : null, bound ? asset.name() : null,
+        link == null ? value(anchor.row,"src_ip") : value(link.network.row,"src_ip"),
+        link == null ? "" : value(link.network.row,"dst_ip"), scope.source,
+        strong ? "P1" : login == null ? "P3" : "P2", strong ? "HIGH" : login == null ? "LOW" : "MEDIUM",
+        anchor.at,evidence.getLast().at(),evidence.size(),reasons,gaps,evidence,ids,"ACCOUNT_SEQUENCE","account",anchor.principal,
+        bound ? "CONFIRMED" : conflict ? "AMBIGUOUS" : "UNKNOWN", bound ? List.of() : List.copyOf(owners));
   }
 
-  private static PriorityHunt.Match match(Scope scope, Asset asset, Completion completion) {
-    var chain = completion.chain;
-    var login = chain.login.event;
-    var network = completion.network;
-    var evidence = new ArrayList<PriorityHunt.Evidence>();
-    for (var failure : chain.login.failures) evidence.add(proof(scope,failure,"로그인 인증 실패","DIRECT"));
-    evidence.add(proof(scope,login,"같은 계정의 로그인 성공","DIRECT"));
-    boolean membership = chain.privilege.kind.equals(MEMBERSHIP);
-    boolean privilegeLinked = membership || !login.session.isEmpty() && login.session.equals(chain.privilege.session);
-    String privilege = switch (chain.privilege.kind) {
-      case MEMBERSHIP -> "로그인 계정의 SID가 관리자 그룹 구성원으로 추가됨 (Windows "
-          + value(chain.privilege.row,"event_code") + " · " + value(chain.privilege.row,"group_sid") + ")";
-      case "auth.privilege.assigned" -> "로그온 세션에 특수 권한 할당 (Windows 4672)";
-      default -> "호출 계정이 root로 sudo 실행";
-    };
-    evidence.add(proof(scope,chain.privilege,privilege,privilegeLinked ? "DIRECT" : "CONTEXT"));
-    if (completion.process != null) evidence.add(proof(scope,completion.process,"로그온 세션과 네트워크 이벤트의 프로세스 GUID 일치","DIRECT"));
-    evidence.add(proof(scope,network, "외부 연결 · " + value(network.row,"dst_ip") + " [" + port(network.row.get("dst_port")) + "]",
-        completion.direct ? "DIRECT" : "CONTEXT"));
-    evidence.sort(Comparator.comparing(PriorityHunt.Evidence::at).thenComparing(PriorityHunt.Evidence::id));
-    var reasons = new ArrayList<String>();
-    reasons.add("같은 Agent와 계정에서 10분 이내에 서로 다른 인증 실패 5건을 관측한 뒤 로그인이 성공했습니다.");
-    reasons.add(privilege + " 이후 30분 탐지 구간 안에서 외부 연결을 관측했습니다.");
-    if (completion.direct) reasons.add("로그인 세션 식별자로 외부 연결을 대조했습니다.");
-    var gaps = new ArrayList<String>();
-    if (!completion.direct) gaps.add("외부 연결을 로그인 세션에 직접 연결할 식별 근거가 부족합니다. 같은 호스트의 후속 관측입니다.");
-    if (chain.privilege.kind.equals("auth.privilege.assigned")) gaps.add("4672는 로그인 때 부여한 권한을 나타냅니다. 기존 권한 대비 변경 여부는 확인되지 않았습니다.");
-    if (membership) gaps.add("그룹 구성원 추가는 계정 SID로 확인했습니다. 기존 로그인 세션의 권한 토큰 갱신 여부는 확인되지 않았습니다.");
-    String key = HuntWorkspace.hash(String.join("\0","account-sequence-v1", scope.source, scope.asset, login.principal,
-        login.id, login.at.toString()));
-    var ids = evidence.stream().map(e -> eventFlowId("AGENT",e.kind(),e.source(),e.id(),e.at(),scope.asset)).toList();
-    return new PriorityHunt.Match(key, "인증 실패 후 로그인·권한 이벤트 및 외부 연결", asset.assetUid(), asset.name(),
-        value(network.row,"src_ip"),value(network.row,"dst_ip"),scope.source,completion.direct ? "P1" : "P2",
-        completion.direct ? "HIGH" : "MEDIUM",chain.login.failures.getFirst().at,network.at,
-        evidence.size(),reasons,gaps,evidence,ids,"ACCOUNT_SEQUENCE","account",login.principal,"CONFIRMED",List.of());
+  private static String groupKey(String observer, String asset, String principal, String id, Instant at) {
+    return HuntWorkspace.hash(String.join("\0","account-sequence-v2",observer,asset,principal,id,at.toString()));
+  }
+
+  /** Public incidents require the current detector's original-source proof, including the post-change logon on Windows. */
+  static boolean verifiedP1(PriorityHunt.Match match) {
+    if (!"ACCOUNT_SEQUENCE".equals(match.detectionKind()) || !"P1".equals(match.priority())
+        || !"CONFIRMED".equals(match.attribution()) || match.assetUid() == null || match.subject() == null) return false;
+    var direct = match.evidence().stream().filter(e -> "DIRECT".equals(e.relation()) && Objects.equals(e.source(),match.observer()))
+        .sorted(Comparator.comparing(PriorityHunt.Evidence::at)).toList();
+    var anchor = direct.stream().filter(e -> FAILURES.contains(e.kind())
+        && match.groupKey().equals(groupKey(match.observer(),match.assetUid(),match.subject(),e.id(),e.at()))).findFirst();
+    if (anchor.isEmpty()) return false;
+    Instant at = anchor.get().at();
+    var failures = new HashSet<String>();
+    Instant thresholdAt = null, loginAt = null, sudoAt = null, addedAt = null, newSessionAt = null;
+    for (var e : direct) {
+      if (e.at().isBefore(at) || e.at().isAfter(at.plus(CHAIN_WINDOW))) continue;
+      if (FAILURES.contains(e.kind()) && !e.at().isAfter(at.plus(FAILURE_WINDOW))) {
+        if (failures.add(e.originId()) && failures.size() == 5) thresholdAt = e.at();
+      } else if (e.kind().equals(LOGIN) && thresholdAt != null && e.at().isAfter(thresholdAt)) {
+        if (loginAt == null) loginAt = e.at();
+        else if (addedAt != null && e.at().isAfter(addedAt) && newSessionAt == null) newSessionAt = e.at();
+      } else if (loginAt != null && e.at().isAfter(loginAt)) {
+        if (e.kind().equals(MEMBERSHIP) && addedAt == null) addedAt = e.at();
+        if (e.kind().equals(SUDO) && sudoAt == null) sudoAt = e.at();
+        if (e.kind().equals("process.network") && (sudoAt != null && e.at().isAfter(sudoAt)
+            || newSessionAt != null && e.at().isAfter(newSessionAt))) return true;
+      }
+    }
+    return false;
   }
 
   private static PriorityHunt.Evidence proof(Scope scope, Event e, String summary, String relation) {

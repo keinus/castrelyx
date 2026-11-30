@@ -38,6 +38,7 @@ final class PriorityHuntObservationFields {
     if (activity) {
       String code = field(physical,"event_code");
       fields.put("event_code",code);
+      fields.put("native_event_id","coalesce(" + extra("record_id","audit_id","dedup_key") + ",'')");
       fields.put("actor", role(code, extra("TargetUserName"),extra("SubjectUserName"),
           "coalesce(" + extra("User") + ",nullIf(" + field(physical,"actor") + ",''),'')"));
       fields.put("realm", role(code,extra("TargetDomainName"),extra("SubjectDomainName"),field(physical,"realm")));

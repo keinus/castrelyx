@@ -240,8 +240,32 @@ class PriorityHuntTelemetryIntegrationTest {
   }
 
   @Test
+  void readsAnAccountFailureBurstBeforeAnySuccessInBothStorageFormats() throws Exception {
+    for (int i = 1; i <= 5; i++) {
+      var payload = Map.of("event_id", 4625, "record_id", 7000+i, "dedup_key", "security-" + i,
+          "provider", "Microsoft-Windows-Security-Auditing", "channel", "Security", "outcome", "failure",
+          "TargetUserName", "alice", "TargetDomainName", "ACME");
+      insert(-40, "host", "AGENT", "sensor", "auth.login.failure", payload);
+      insert(-40, "host", "AGENT", "sensor", "auth.login.failure", payload);
+    }
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var result = reader.readActivity(end.minusSeconds(60), end, end);
+      assertThat(result.rows()).hasSize(5);
+      assertThat(result.rows()).extracting(row -> row.get("native_event_id")).doesNotContainNull().doesNotHaveDuplicates();
+      var host = new org.castrelyx.manager.asset.Asset(1, "host", "Workstation",
+          org.castrelyx.manager.asset.AssetType.WINDOWS_HOST, "", "", "", "ACTIVE", end.minusSeconds(60), end);
+      var matches = PriorityHuntAccountDetector.correlate(result.rows(), List.of(host),
+          List.of(new PriorityHunt.Binding("sensor", "host", end.minusSeconds(60))), end);
+      assertThat(matches).hasSize(1);
+      assertThat(matches.getFirst().priority()).isEqualTo("P3");
+      assertThat(matches.getFirst().evidence()).hasSize(5);
+    }
+  }
+
+  @Test
   void accountActivityScopesProcessEvidenceToActiveAuthSourcesAndUsesRoleSpecificWindowsIds() throws Exception {
-    insert(-50, "host", "AGENT", "agent", "auth.login.failure", Map.of("event_id", 4625, "actor", "wrong",
+    for (int i = 0; i < 5; i++) insert(-50-i, "host", "AGENT", "agent", "auth.login.failure", Map.of("event_id", 4625, "actor", "wrong",
         "fields", Map.of("SubjectLogonId", "0x3e7", "TargetUserName", "alice", "TargetDomainName", "CORP")));
     insert(-40, "host", "AGENT", "agent", "auth.login.success",
         Map.of("event_id", 4624, "fields", Map.of("TargetUserName","alice", "TargetLogonId","0x1234")));
@@ -264,7 +288,7 @@ class PriorityHuntTelemetryIntegrationTest {
       if (physical) { execute(HuntReadModel.install(database, storage.readModel(true))); storage.readModel(true); }
       var result = reader.readActivity(end.minusSeconds(60), end, end);
       assertThat(result.truncated()).isFalse();
-      assertThat(result.rows()).hasSize(7);
+      assertThat(result.rows()).hasSize(11);
       var byType = new HashMap<Object, Map<String,Object>>();
       result.rows().forEach(row -> byType.put(row.get("event_type"),row));
       assertThat(byType.get("auth.login.failure")).containsEntry("actor","alice").containsEntry("realm","CORP")
