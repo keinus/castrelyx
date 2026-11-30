@@ -56,6 +56,9 @@ class PriorityHuntAccountDetectorTest {
       row.put("outcome", "unknown"); // Native successful group adds in the historical Windows collector.
     } else if (kind.equals(NETWORK)) {
       row.put("actor", "ACME\\alice");
+      row.put("provider", "Microsoft-Windows-Sysmon");
+      row.put("channel", "Microsoft-Windows-Sysmon/Operational");
+      row.put("event_code", "3");
       row.put("src_ip", "10.0.0.7");
       row.put("src_port", 50123);
       row.put("dst_ip", "8.8.4.4");
@@ -103,6 +106,7 @@ class PriorityHuntAccountDetectorTest {
     rows.get(6).put("actor", "root"); // Historical Agent actor is the run-as user.
     rows.get(6).put("sudo_caller", "alice");
     rows.get(6).put("sudo_run_as", "root");
+    rows.getLast().put("connection_state", "ESTABLISHED");
     return rows;
   }
 
@@ -339,6 +343,27 @@ class PriorityHuntAccountDetectorTest {
       edit.accept(changed);
       assertThat(only(changed).priority()).isEqualTo("P2");
     }
+  }
+
+  @Test void initiatedTcpAttemptWithoutEstablishedStateCannotCompleteASudoIncident() {
+    var rows = linux();
+    rows.getLast().remove("connection_state");
+    assertThat(only(rows).priority()).isEqualTo("P2");
+    assertThat(only(rows).evidence()).extracting(PriorityHunt.Evidence::kind).doesNotContain(NETWORK);
+  }
+
+  @Test void anEventNumberFromAnotherProviderCannotStandInForSysmonNetworkConnect() {
+    var rows = windows();
+    var event = rows.getLast();
+    event.put("provider", "Other-Network-Provider");
+    assertThat(only(rows).priority()).isEqualTo("P2");
+    event.remove("provider");
+    event.put("channel", "Application");
+    assertThat(only(rows).priority()).isEqualTo("P2");
+    event.put("provider", "Microsoft-Windows-Sysmon");
+    event.put("channel", "Microsoft-Windows-Sysmon/Operational");
+    event.put("event_code", "1");
+    assertThat(only(rows).priority()).isEqualTo("P2");
   }
 
   @Test void excludesTheUnrelatedOriginAndKeepsAmbiguousHostTrafficOutOfBothAccountTimelines() {

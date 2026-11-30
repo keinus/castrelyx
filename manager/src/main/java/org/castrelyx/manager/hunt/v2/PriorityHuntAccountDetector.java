@@ -144,10 +144,13 @@ public final class PriorityHuntAccountDetector {
   }
 
   private static boolean windowsAudit(Map<String,Object> row) {
+    return windowsSource(row, "Microsoft-Windows-Security-Auditing", "Security");
+  }
+
+  private static boolean windowsSource(Map<String,Object> row, String expectedProvider, String expectedChannel) {
     String provider = value(row,"provider"), channel = value(row,"channel");
-    return provider.isEmpty() ? channel.equalsIgnoreCase("Security")
-        : provider.equalsIgnoreCase("Microsoft-Windows-Security-Auditing")
-            && (channel.isEmpty() || channel.equalsIgnoreCase("Security"));
+    return provider.isEmpty() ? channel.equalsIgnoreCase(expectedChannel)
+        : provider.equalsIgnoreCase(expectedProvider) && (channel.isEmpty() || channel.equalsIgnoreCase(expectedChannel));
   }
 
   private static String principal(Map<String,Object> row, String actor) {
@@ -173,16 +176,18 @@ public final class PriorityHuntAccountDetector {
     var dst = address(value(row, "dst_ip"));
     String initiated = value(row, "initiated").toLowerCase(Locale.ROOT);
     String state = value(row,"connection_state").toUpperCase(Locale.ROOT);
-    boolean connected = established(row) || Set.of("ESTABLISHED", "CONNECTED").contains(state);
-    if (src == null || dst == null || src.equals(dst) || !external(dst)
+    // Sysmon event 3 records an observed process connection. Generic Initiated only identifies direction.
+    boolean connected = established(row) || Set.of("ESTABLISHED", "CONNECTED").contains(state)
+        || state.isEmpty() && "3".equals(value(row,"event_code"))
+            && windowsSource(row, "Microsoft-Windows-Sysmon", "Microsoft-Windows-Sysmon/Operational");
+    if (!connected || src == null || dst == null || src.equals(dst) || !external(dst)
         || port(row.get("src_port")) == 0 || port(row.get("dst_port")) == 0
         || !Set.of("tcp","udp").contains(value(row,"protocol").toLowerCase(Locale.ROOT))
-        || !state.isEmpty() && !connected
         || Set.of("failure","failed","denied","blocked").contains(value(row,"outcome").toLowerCase(Locale.ROOT)))
       return false;
     if (!initiated.isEmpty()) return Set.of("true","1").contains(initiated)
         && (outbound(row,src) || external(src) && value(row,"local_orig").isEmpty() && value(row,"local_resp").isEmpty());
-    return connected && outbound(row,src);
+    return outbound(row,src);
   }
 
   private static List<Episode> sequences(List<Event> events) {
