@@ -204,10 +204,12 @@ public class AssetService {
         """, storedAt, conflict ? null : assetUid, conflict, addressConflict ? null : address,
         addressConflict, sourceId);
     if (conflict) {
+      agentHistory.openConflict(sourceId, at);
       agentHistory.closeBinding(sourceId, at);
       agentHistory.closeAddresses(sourceId, at);
       return false;
     }
+    if (previous.conflicted()) agentHistory.closeConflict(sourceId, at);
     if (previous.conflicted() || !Objects.equals(assetUid, previous.assetUid())) {
       agentHistory.closeAddresses(sourceId, at);
     }

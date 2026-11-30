@@ -32,6 +32,22 @@ public final class AgentAssetHistory {
         """, Timestamp.from(at), source);
   }
 
+  // The authenticated observation row already serializes changes for this source.
+  void openConflict(String source, Instant at) {
+    db.update("""
+        insert into hunt_agent_binding_conflicts(source_id,conflict_from)
+        select ?,? where not exists (
+          select 1 from hunt_agent_binding_conflicts where source_id=? and until_at is null)
+        """, source, Timestamp.from(at), source);
+  }
+
+  void closeConflict(String source, Instant at) {
+    db.update("""
+        update hunt_agent_binding_conflicts set until_at=?
+        where source_id=? and until_at is null and conflict_from<?
+        """, Timestamp.from(at), source, Timestamp.from(at));
+  }
+
   void recordBinding(String source, long asset, Instant observedAt, Timestamp confirmedAt) {
     db.update("""
         update hunt_agent_binding_history
@@ -114,6 +130,7 @@ public final class AgentAssetHistory {
     Timestamp before = Timestamp.from(Instant.now().minus(RETENTION));
     db.update("delete from hunt_agent_address_history where valid_until < ?", before);
     db.update("delete from hunt_agent_binding_history where until_at < ?", before);
+    db.update("delete from hunt_agent_binding_conflicts where until_at < ?", before);
     db.update("delete from hunt_agent_interface_observations where observed_at < ?", before);
   }
 
