@@ -1,6 +1,7 @@
 package org.castrelyx.manager.hunt.v2;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.URI;
@@ -302,6 +303,93 @@ class PriorityHuntNovelTelemetryIntegrationTest {
         .contains("unwarned").doesNotContain("too-early","forged","family","context","wrong-sensor","reused","no-native");
     assertThat(wider.flows().stream().filter(f -> "unwarned".equals(f.get("connection_uid"))))
         .singleElement().satisfies(r -> assertThat(r).doesNotContainKey("notice_name"));
+  }
+
+  @Test void unrelatedWarningFloodLeavesEmptyWindowsAndCompletePeriodicServicesAssessableInBothSchemas() throws Exception {
+    history(SENSOR,SRC,OTHER,1,2,3);
+    for (int i=1; i<=40; i++) {
+      String uid = "isolated-" + i;
+      wire(from.plusSeconds(i),SENSOR,"10.8.0."+i,DST,uid,443,"SF");
+      warning(from.plusSeconds(i+1L),SENSOR,"zeek.notice","notice-"+uid,Map.of("uid",uid));
+    }
+    String unwarned = "8.8.4.4";
+    for (int i=0; i<70; i++) {
+      String uid = "other-service-" + i;
+      wire(from.plusSeconds(1),SENSOR,SRC,unwarned,uid,8000+i,"SF");
+      warning(from.plusSeconds(2),SENSOR,"zeek.weird","notice-"+uid,Map.of("uid",uid));
+      String incoming = "incoming-" + i;
+      add(from.plusMillis(100+i), "SECURITY_ROUTER",SENSOR,"zeek.conn","event-"+incoming,
+          Map.of("uid",incoming,"id.orig_h",SRC,"id.resp_h",unwarned,"id.orig_p",51000,"id.resp_p",443,
+              "conn_state","SF","proto","tcp","local_orig",false,"local_resp",true));
+      warning(from.plusSeconds(1),SENSOR,"zeek.notice","notice-"+incoming,Map.of("uid",incoming));
+    }
+    sequence(SRC,unwarned);
+    sequence(SRC,DST);
+    String parent = "seq-"+SRC+"-"+DST+"-10";
+    warning(from.plusSeconds(361),SENSOR,"zeek.notice","corroborating",Map.of("uid",parent));
+    flush();
+
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var empty = reader.read(from,from.plusSeconds(60),until,SENSOR);
+      assertThat(empty.scanned()).isEqualTo(180);
+      assertThat(empty.limited()).isFalse();
+      assertThat(empty.historyMissing()).isFalse();
+      assertThat(empty.flows()).isEmpty();
+
+      var complete = reader.read(from,until,until);
+      assertThat(complete.limited()).isFalse();
+      assertThat(complete.flows()).hasSize(40);
+      assertThat(complete.flows().stream().filter(r -> r.containsKey("notice_id")))
+          .extracting(r -> r.get("connection_uid")).containsExactly(parent);
+      var matches = PriorityHuntNovelDetector.correlate(complete.flows(),List.of(),until);
+      assertThat(matches).extracting(PriorityHunt.Match::destinationIp,PriorityHunt.Match::priority)
+          .containsExactlyInAnyOrder(tuple(PriorityHuntCorrelator.address(DST).getHostAddress(),"P2"),tuple(unwarned,"P3"));
+    }
+  }
+
+  @Test void aWarningOnARepeatingServiceKeepsPriorityWhenTheCandidateBudgetReallyOverflows() throws Exception {
+    history(SENSOR,SRC,OTHER,1,2,3);
+    for (int i=1; i<=35; i++) {
+      String uid = "single-" + i;
+      wire(from.plusSeconds(i),SENSOR,"10.8.0."+i,DST,uid,443,"SF");
+      warning(from.plusSeconds(i+1L),SENSOR,"zeek.notice","notice-"+uid,Map.of("uid",uid));
+    }
+    for (int pair=1; pair<=33; pair++)
+      for (int i=0; i<20; i++)
+        wire(from.plusSeconds((pair==33 ? 60 : 180) + 30L*i),SENSOR,SRC,"9.1.1."+pair,
+            "member-"+pair+"-"+i,443,"SF");
+    warning(from.plusSeconds(361),SENSOR,"zeek.notice","priority",Map.of("uid","member-33-10"));
+    flush();
+
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var result = reader.read(from,until,until);
+      assertThat(result.limited()).isTrue();
+      assertThat(result.flows()).hasSize(32*20);
+      var matches = PriorityHuntNovelDetector.correlate(result.flows(),List.of(),until);
+      assertThat(matches).filteredOn(m -> m.priority().equals("P2"))
+          .extracting(PriorityHunt.Match::destinationIp).containsExactly("9.1.1.33");
+    }
+  }
+
+  @Test void aRealWarningParentOverflowOmitsOnlyTheUncertainPair() throws Exception {
+    history(SENSOR,SRC,OTHER,1,2,3);
+    for (int i=0; i<65; i++) {
+      String uid = "busy-receipt-" + i;
+      var at = from.plusSeconds(60+20L*i);
+      wire(at,SENSOR,SRC,DST,uid,443,"SF");
+      warning(at.plusSeconds(1),SENSOR,"zeek.notice","notice-"+uid,Map.of("uid",uid));
+    }
+    String complete = "8.8.4.4";
+    sequence(SRC,complete);
+    warning(from.plusSeconds(361),SENSOR,"zeek.notice","complete-notice",Map.of("uid","seq-"+SRC+"-"+complete+"-10"));
+    flush();
+    var result = reader.read(from,until,until);
+    assertThat(result.limited()).isTrue();
+    assertThat(result.flows()).hasSize(20).allMatch(flow -> complete.equals(flow.get("dst_ip")));
+    assertThat(PriorityHuntNovelDetector.correlate(result.flows(),List.of(),until))
+        .extracting(PriorityHunt.Match::priority).containsExactly("P2");
   }
 
   @Test void anOverflowingPairDoesNotSupplyAPartialSequenceOrHideACompletePair() throws Exception {
