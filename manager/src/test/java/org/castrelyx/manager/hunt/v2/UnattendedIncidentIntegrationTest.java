@@ -125,8 +125,9 @@ class UnattendedIncidentIntegrationTest {
     Instant replayInserted = Instant.now();
     assertThat(FIXTURE.rawRowCount()).isEqualTo(44);
     await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
-      Timestamp checkpoint = db.queryForObject("select live_until from hunt_priority_windows where scope_id not in (?,?)",
-          Timestamp.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE);
+      Timestamp checkpoint = db.queryForObject("select live_until from hunt_priority_windows where scope_id not in (?,?,?)",
+          Timestamp.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE,
+          PriorityHuntScheduler.FIREWALL_SCOPE);
       assertThat(checkpoint).isNotNull();
       assertThat(checkpoint.toInstant()).isAfter(replayInserted);
     });

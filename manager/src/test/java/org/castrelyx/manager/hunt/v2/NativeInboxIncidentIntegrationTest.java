@@ -126,8 +126,9 @@ class NativeInboxIncidentIntegrationTest {
     FIXTURE.insert(retransmission);
     Instant inserted = Instant.now();
     await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> {
-      var checkpoint = db.queryForObject("select live_until from hunt_priority_windows where scope_id not in (?,?)",
-          Timestamp.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE);
+      var checkpoint = db.queryForObject("select live_until from hunt_priority_windows where scope_id not in (?,?,?)",
+          Timestamp.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE,
+          PriorityHuntScheduler.FIREWALL_SCOPE);
       assertThat(checkpoint.toInstant()).isAfter(inserted);
     });
     assertThat(FIXTURE.rawRowCount()).isEqualTo(44);
