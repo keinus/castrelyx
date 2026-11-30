@@ -48,7 +48,7 @@ public class PriorityHuntNovelTelemetry {
     var scopes = new ArrayList<Tracked>();
     Instant floor = asOf.minus(Duration.ofDays(30));
     for (var match : tracked) {
-      if (!"P3".equals(match.priority()) || !PriorityHuntNovelDetector.KIND.equals(match.detectionKind())
+      if (!Set.of("P3","P2").contains(match.priority()) || !PriorityHuntNovelDetector.KIND.equals(match.detectionKind())
           || match.evidence().stream().anyMatch(e -> "activity.explained".equals(e.kind()))) continue;
       var end = match.evidence().stream().filter(e -> PriorityHuntNovelDetector.BASELINE.equals(e.kind())
               && "CONTEXT".equals(e.relation()) && Objects.equals(match.observer(),e.source())
@@ -375,7 +375,11 @@ public class PriorityHuntNovelTelemetry {
         evidence.add(new PriorityHunt.Evidence(proof,match.observer(),"activity.explained",at,
             "뒤늦게 수집된 Zeek 기록에서 같은 Router와 출발지의 이전 목적지 방문을 확인했습니다.",
             "COUNTEREVIDENCE",PriorityHuntCorrelator.eventOrigin(match.observer(),proof,at)));
-        result.add(match.withEvidence(evidence,match.gaps()));
+        result.add(new PriorityHunt.Match(match.groupKey(),"이전 방문이 확인된 목적지로 주기적 통신",match.assetUid(),
+            match.assetName(),match.sourceIp(),match.destinationIp(),match.observer(),"P3","LOW",match.firstSeenAt(),
+            match.lastSeenAt(),match.flowCount(),List.of("최초 판정 이후 같은 Router와 출발지에서 이 목적지를 방문한 과거 연결을 확인했습니다."),
+            match.gaps(),evidence,match.flowIds(),match.detectionKind(),match.subjectType(),match.subject(),
+            match.attribution(),match.candidateAssets()));
       }
       return List.copyOf(result);
     }

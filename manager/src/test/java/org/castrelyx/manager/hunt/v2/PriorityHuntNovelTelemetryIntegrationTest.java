@@ -186,6 +186,12 @@ class PriorityHuntNovelTelemetryIntegrationTest {
     var original = PriorityHuntNovelDetector.correlate(reader.read(from,until,until).flows(),List.of(),until);
     assertThat(original).hasSize(2).allMatch(m -> m.priority().equals("P3"));
     assertThat(reader.explainPriorVisits(original,until)).isEmpty();
+    warning(from.plusSeconds(61),SENSOR,"zeek.notice","real-security-warning",
+        Map.of("uid","seq-"+SRC+"-"+DST+"-0","note","Scan::Address_Scan"));
+    flush();
+    var warned = PriorityHuntNovelDetector.correlate(reader.read(from,until,until).flows(),List.of(),until).stream()
+        .filter(m -> "P2".equals(m.priority())).toList();
+    assertThat(warned).hasSize(1);
     for (boolean physical : List.of(false, true)) {
       if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
       var checked = reader.explainPriorVisits(original,until.plusSeconds(1));
@@ -201,6 +207,11 @@ class PriorityHuntNovelTelemetryIntegrationTest {
         });
       });
       assertThat(reader.explainPriorVisits(checked,until.plusSeconds(2))).isEmpty();
+      assertThat(reader.explainPriorVisits(warned,until.plusSeconds(1))).singleElement().satisfies(m -> {
+        assertThat(m.priority()).isEqualTo("P3");
+        assertThat(m.groupKey()).isEqualTo(warned.getFirst().groupKey());
+        assertThat(m.evidence()).extracting(PriorityHunt.Evidence::kind).contains("zeek.notice","activity.explained");
+      });
     }
   }
 
