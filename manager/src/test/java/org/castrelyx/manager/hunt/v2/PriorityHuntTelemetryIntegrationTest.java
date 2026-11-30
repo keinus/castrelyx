@@ -111,10 +111,76 @@ class PriorityHuntTelemetryIntegrationTest {
     execute("INSERT INTO " + database + ".manager_events SELECT fromUnixTimestamp64Milli(" +
         end.minusSeconds(10).toEpochMilli() + "), 'router', 'SECURITY_ROUTER', 'sensor','zeek.conn','INFO',"
         + "concat('{\"dst_ip\":\"192.0.2.1\",\"event_id\":\"',toString(number),'\"}') FROM numbers(4097)");
-    var result = reader.read(from, end, end, List.of("192.0.2.1"));
+    insert(-35,"quiet-router","SECURITY_ROUTER","quiet","zeek.conn",Map.of("dst_ip","192.0.2.1","event_id","quiet-wire"));
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      for (var result : List.of(reader.read(from, end, end, List.of("192.0.2.1")),
+          reader.readIndicators(from,end,end,List.of(indicator("ip","192.0.2.1"))))) {
+        assertThat(result.truncated()).isTrue();
+        assertThat(result.coverageTruncated()).isFalse();
+        assertThat(result.clippedSources()).containsExactly("SECURITY_ROUTER:sensor");
+        assertThat(result.rows()).singleElement().satisfies(row -> assertThat(row).containsEntry("source_id","quiet"));
+      }
+    }
+  }
+
+  @Test void aCrowdedAuthSensorDoesNotSuppressACompleteOtherAccount() throws Exception {
+    execute("INSERT INTO " + database + ".manager_events SELECT fromUnixTimestamp64Milli("
+        + end.minusSeconds(3).toEpochMilli() + "), 'busy-host','AGENT','busy','auth.login.failure','INFO',"
+        + "concat('{\"actor\":\"eve\",\"dedup_key\":\"distinct-',toString(number),'\"}') FROM numbers(1366)");
+    for (int i = 0; i < 5; i++) insert(-30+i,"quiet-host","AGENT","quiet","auth.login.failure",
+        Map.of("actor","alice","outcome","failure","dedup_key","quiet-" + i));
+    insert(-20,"quiet-host","AGENT","quiet","auth.login.success",Map.of("actor","alice","outcome","success"));
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var result = reader.readActivity(end.minusSeconds(60),end,end);
+      assertThat(result.truncated()).isTrue();
+      assertThat(result.clippedSources()).containsExactly("AGENT:busy");
+      assertThat(result.rows()).hasSize(6).allMatch(r -> r.get("source_id").equals("quiet"));
+      assertThat(PriorityHuntAccountDetector.correlate(result.rows(),List.of(),List.of(),end))
+          .extracting(PriorityHunt.Match::priority).containsExactly("P2");
+    }
+  }
+
+  @Test void accountCoverageUsesFieldsAvailableForInvestigatingThisHost() throws Exception {
+    insert(-50,"host","AGENT","edge","auth.login.failure",Map.of("actor","alice","outcome","failure"));
+    insert(-42,"host","AGENT","edge","auth.login.success",Map.of("event_id",4624,"channel","Security",
+        "TargetUserName","alice","TargetLogonId","0x123"));
+    insert(-30,"host","AGENT","edge","auth.login.success",Map.of("event_id",4624,"session_id","0x41"));
+    insert(-14,"host","AGENT","edge","auth.login.success",Map.of("event_id",4624,"channel","Security",
+        "TargetUserName","alice","TargetLogonId","0x0"));
+    var socket = Map.<String,Object>of("src_ip","10.0.0.8","dst_ip","8.8.8.8","src_port",51000,"dst_port",443,"proto","tcp");
+    var linked = new HashMap<>(socket);
+    linked.put("ProcessGuid","{8531ccaa-1baa-4da3-aa1e-ff15a0530bc1}");
+    insert(-45,"host","AGENT","edge","process.network",linked);
+    insert(-10,"host","AGENT","edge","process.network",socket);
+    insert(-5,"host","AGENT","edge","process.network",Map.of("session_id","42"));
+    insert(-2,"host","AGENT","edge","process.network",Map.of());
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var result = reader.readActivity(end.minusSeconds(60),end,end);
+      assertThat(result.lastAgentAt()).isEqualTo(end.minusSeconds(2));
+      assertThat(result.sourceSignals().get("AGENT:edge")).containsExactlyInAnyOrderEntriesOf(
+          Map.of("AUTH",end.minusSeconds(14),"AUTH_SESSION",end.minusSeconds(42),"PROCESS_NETWORK",end.minusSeconds(45)));
+    }
+  }
+
+  @Test void failureReadingOneTypedSourceStillAllowsAnIndependentSensorUsingTheSameId() throws Exception {
+    insert(-20,"host","AGENT","shared","process.network",Map.of("dst_ip","8.8.8.8","event_id","socket"));
+    insert(-10,"router","SECURITY_ROUTER","shared","zeek.conn",Map.of("dst_ip","8.8.8.8","event_id","wire"));
+    var broken = new HuntStorage(new ManagerProperties("test","http://localhost",
+        new ManagerProperties.ClickHouse(endpoint,database,"huntqa","huntqa-local-only","unused")),json) {
+      @Override public List<Map<String,Object>> read(HuntSql.Statement sql,String queryId) {
+        if (queryId.endsWith("-events") && sql.parameters().containsValue("AGENT:shared"))
+          throw new IllegalStateException("simulated source read failure");
+        return super.read(sql,queryId);
+      }
+    };
+    var result = new PriorityHuntTelemetry(broken).read(end.minusSeconds(60),end,end,List.of("8.8.8.8"));
     assertThat(result.truncated()).isTrue();
-    assertThat(result.coverageTruncated()).isFalse();
-    assertThat(result.rows()).hasSize(4096);
+    assertThat(result.clippedSources()).containsExactly("AGENT:shared");
+    assertThat(result.rows()).singleElement().satisfies(r ->
+        assertThat(r).containsEntry("source_type","SECURITY_ROUTER").containsEntry("source_id","shared"));
   }
 
   @Test
@@ -231,6 +297,7 @@ class PriorityHuntTelemetryIntegrationTest {
     insert(-8000,"host","AGENT","a","process.start",Map.of()); // Legacy fallback uses observed_at
     insert(-9000,"host","SYSLOG","s","auth.login.failure",Map.of("stored_at",end.toString()));
     insert(-1800,"host","AGENT","a","process.start",Map.of("stored_at",end.toString()));
+    execute("OPTIMIZE TABLE " + database + ".manager_events FINAL");
     for (boolean physical : List.of(false,true)) {
       if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
       var late = reader.lateActivity(receivedAfter,end,liveFrom);
@@ -303,8 +370,7 @@ class PriorityHuntTelemetryIntegrationTest {
       assertThat(byType.get("auth.privilege.sudo")).containsEntry("sudo_caller","alice").containsEntry("sudo_run_as","root");
       assertThat(json.writeValueAsString(result.rows())).doesNotContain("private-argument", "message");
       assertThat(result.sourceLastSeen()).containsKey("AGENT:other");
-      assertThat(result.signalLastSeen()).containsEntry("AUTH",end.minusSeconds(40))
-          .containsEntry("PROCESS_NETWORK",end.minusSeconds(5));
+      assertThat(result.signalLastSeen()).containsEntry("AUTH",end.minusSeconds(40)).doesNotContainKey("PROCESS_NETWORK");
     }
   }
 
@@ -313,11 +379,24 @@ class PriorityHuntTelemetryIntegrationTest {
     execute("INSERT INTO " + database + ".manager_events SELECT fromUnixTimestamp64Milli(" +
         end.minusSeconds(10).toEpochMilli() + "), 'host', 'AGENT', toString(number),'process.start','INFO',"
         + "'{}' FROM numbers(1025)");
+    insert(-8,"router","SECURITY_ROUTER","quiet-edge","zeek.conn",Map.of("dst_ip","192.0.2.1","event_id","kept"));
+    for (int i=0; i<5; i++) insert(-40-i,"hidden-host","AGENT","hidden","auth.login.failure",
+        Map.of("actor","alice","dedup_key","hidden-login-"+i,"outcome","failure"));
+    insert(-35,"hidden-host","AGENT","hidden","process.network",Map.of("dst_ip","192.0.2.1","dedup_key","hidden-socket"));
     var result = reader.read(end.minusSeconds(60), end, end, List.of("192.0.2.1"));
     assertThat(result.coverageTruncated()).isTrue();
-    assertThat(result.truncated()).isFalse();
-    assertThat(result.sourceLastSeen()).hasSize(1024);
+    assertThat(result.clippedSources()).contains("*");
+    assertThat(result.sourceLastSeen().keySet().stream().filter(key -> key.startsWith("AGENT:"))).hasSize(1024);
+    assertThat(result.rows()).singleElement().satisfies(row -> assertThat(row).containsEntry("source_id","quiet-edge"));
     assertThat(result.lastAgentAt()).isEqualTo(end.minusSeconds(10));
+    var account = reader.readActivity(end.minusSeconds(60),end,end,"AGENT:hidden");
+    assertThat(account.coverageTruncated()).isFalse();
+    assertThat(account.sourceLastSeen()).containsOnlyKeys("AGENT:hidden");
+    assertThat(account.rows()).hasSize(6).allMatch(r -> "hidden".equals(r.get("source_id")));
+    var intel = reader.readIndicators(end.minusSeconds(60),end,end,List.of(indicator("ip","192.0.2.1")),"AGENT:hidden");
+    assertThat(intel.sourceLastSeen()).containsKey("AGENT:hidden");
+    assertThat(intel.clippedSources()).doesNotContain("AGENT:hidden");
+    assertThat(intel.rows()).extracting(r -> r.get("source_id")).containsExactlyInAnyOrder("hidden","quiet-edge");
   }
 
   @Test

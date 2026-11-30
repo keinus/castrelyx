@@ -12,6 +12,9 @@ public class PriorityHuntTelemetry {
   private static final int EVENT_LIMIT = 4096;
   private static final int ACTIVITY_FAMILY_LIMIT = EVENT_LIMIT / 3;
   private static final int SENSOR_LIMIT = 1024;
+  private static final int SOURCES_PER_READ = 32;
+  private static final int MAX_EVENT_READS = 128;
+  private static final int MAX_RETAINED_ROWS = EVENT_LIMIT * 8;
   private static final String UTC_FORMAT = "'%Y-%m-%dT%H:%i:%S.%fZ','UTC'";
   private static final String AGENT = "raw.source_type='AGENT'";
   private static final String ROUTER = "raw.source_type='SECURITY_ROUTER'";
@@ -28,6 +31,7 @@ public class PriorityHuntTelemetry {
   private static final String HASH = "((" + WIRE + " AND raw.event_type IN ('suricata.fileinfo','zeek.files')) OR ("
       + AGENT + " AND raw.event_type IN ('process.start','file.hash')))";
   private enum Lane { IP, INDICATORS, ACTIVITY }
+  private record Source(String key,long events) {}
   private final HuntStorage storage;
 
   public PriorityHuntTelemetry(HuntStorage storage) { this.storage = storage; }
@@ -42,11 +46,17 @@ public class PriorityHuntTelemetry {
       values.add(PriorityHuntIntel.literalIp(ip));
     }
     var window = new Window(from, until, asOf);
-    return window.read(Lane.IP, ipPredicate(window.sql, values), Set.of());
+    return window.read(Lane.IP, ipPredicate(window.sql, values), Set.of(),null);
   }
 
   public PriorityHunt.Telemetry readIndicators(Instant from, Instant until, Instant asOf, List<PriorityHunt.Indicator> indicators) {
+    return readIndicators(from,until,asOf,indicators,null);
+  }
+
+  public PriorityHunt.Telemetry readIndicators(Instant from, Instant until, Instant asOf,
+      List<PriorityHunt.Indicator> indicators, String source) {
     validateWindow(from, until, asOf);
+    validateSource(source,false);
     if (indicators == null) throw new IllegalArgumentException("위협 지표 목록이 필요합니다.");
     Map<String,Set<String>> groups = Map.of("ip", new TreeSet<>(), "domain", new TreeSet<>(), "sha256", new TreeSet<>());
     int distinct = 0;
@@ -67,18 +77,26 @@ public class PriorityHuntTelemetry {
     }
     if (!groups.get("sha256").isEmpty())
       predicates.put("sha256","(" + HASH + " AND observed_sha256 IN (" + parameters(window.sql,groups.get("sha256"),false) + "))");
-    return window.read(Lane.INDICATORS, String.join(" OR ",predicates.values()), predicates.keySet());
+    return window.read(Lane.INDICATORS, String.join(" OR ",predicates.values()), predicates.keySet(),source);
   }
 
   public PriorityHunt.Telemetry readActivity(Instant from, Instant until, Instant asOf) {
+    return readActivity(from,until,asOf,null);
+  }
+
+  public PriorityHunt.Telemetry readActivity(Instant from, Instant until, Instant asOf, String source) {
     validateWindow(from, until, asOf);
+    validateSource(source,true);
     var window = new Window(from, until, asOf);
-    // A failure burst starts the follow-up even when no successful login has arrived.
-    // The same host can have multiple collectors; keep their input streams independent.
-    String anchors = "SELECT raw.asset_uid,raw.source_id FROM " + window.table + " AS raw WHERE "
-        + window.range + " AND " + AGENT + " AND " + FAILURE + " GROUP BY raw.asset_uid,raw.source_id HAVING count()>=5";
-    String candidates = AGENT + " AND " + ACTIVITY + " AND (raw.asset_uid,raw.source_id) IN (" + anchors + ")";
-    return window.read(Lane.ACTIVITY, candidates, Set.of());
+    return window.read(Lane.ACTIVITY, AGENT + " AND " + ACTIVITY, Set.of(),source);
+  }
+
+  private static void validateSource(String source,boolean agentOnly) {
+    if (source == null) return;
+    int split = source.indexOf(':');
+    if (split<0 || source.substring(split+1).isBlank()
+        || !(source.startsWith("AGENT:") || !agentOnly && source.startsWith("SECURITY_ROUTER:")))
+      throw new IllegalArgumentException("지원하지 않는 헌팅 수집원입니다.");
   }
 
   /** Inclusive event-time extrema for retained Agent records that arrived after a prior scan. */
@@ -90,10 +108,14 @@ public class PriorityHuntTelemetry {
     Instant floor = asOf.minus(Duration.ofDays(30));
     if (!receivedAfter.isBefore(asOf) || !floor.isBefore(liveFrom)) return null;
     var window = new Window(floor,liveFrom,asOf);
+    // The canonical writer stamps stored_at before inserting. A merge can rescan an old part,
+    // while the bounded stored_at interval still decides whether the record actually arrived late.
+    String recentParts = "SELECT name FROM system.parts WHERE database=" + window.sql.parameter(storage.database(),"String")
+        + " AND table='manager_events' AND modification_time >= " + window.time(receivedAfter.minus(Duration.ofMinutes(2)));
     String query = "SELECT formatDateTime(minOrNull(raw.observed_at)," + UTC_FORMAT + ") AS first_at,"
         + "formatDateTime(maxOrNull(raw.observed_at)," + UTC_FORMAT + ") AS last_at FROM " + window.table
         + " AS raw WHERE " + window.range + " AND " + AGENT + " AND raw.source_id!='' AND " + ACTIVITY
-        + " AND " + window.stored + " > " + window.time(receivedAfter) + " FORMAT JSONEachRow";
+        + " AND raw._part IN (" + recentParts + ") AND " + window.stored + " > " + window.time(receivedAfter) + " FORMAT JSONEachRow";
     var row = storage.read(window.sql.statement(query),window.request + "-late").getFirst();
     return row.get("first_at") instanceof String first
         ? new LateWindow(Instant.parse(first),Instant.parse((String) row.get("last_at"))) : null;
@@ -124,7 +146,9 @@ public class PriorityHuntTelemetry {
     final String id = physical ? "raw.hunt2_id" : HuntReadModel.identity("raw");
     final String request = "hunt-" + UUID.randomUUID();
     final String range;
+    final long minute;
     Window(Instant from, Instant until, Instant asOf) {
+      minute = asOf.getEpochSecond()/60;
       String cutoff = time(asOf);
       range = "raw.observed_at >= " + time(from) + " AND raw.observed_at < " + time(until)
           + " AND raw.observed_at <= " + cutoff + " AND " + stored + " <= " + cutoff;
@@ -134,11 +158,18 @@ public class PriorityHuntTelemetry {
       return "parseDateTime64BestEffort(" + sql.parameter(instant.toString(),"String") + ",3,'UTC')";
     }
 
-    PriorityHunt.Telemetry read(Lane lane, String predicate, Set<String> indicatorTypes) {
+    PriorityHunt.Telemetry read(Lane lane, String predicate, Set<String> indicatorTypes,String selected) {
       var signals = new LinkedHashMap<String,String>();
       if (lane != Lane.INDICATORS) {
-        signals.put("AUTH", AGENT + " AND " + LOGINS);
-        signals.put("PROCESS_NETWORK", PROCESS_NETWORK);
+        String login = AGENT + " AND " + LOGINS, network = PROCESS_NETWORK;
+        if (lane == Lane.ACTIVITY) {
+          login += " AND " + PriorityHuntObservationFields.identifiableLogin(physical);
+          network += " AND " + PriorityHuntObservationFields.linkedSocket(physical);
+          signals.put("AUTH_SESSION", AGENT + " AND raw.event_type='auth.login.success' AND "
+              + PriorityHuntObservationFields.linkedLogin(physical));
+        }
+        signals.put("AUTH",login);
+        signals.put("PROCESS_NETWORK",network);
       }
       if (lane == Lane.IP || indicatorTypes.contains("ip")) signals.put("ROUTER_FLOW", ROUTER_FLOW);
       if (indicatorTypes.contains("domain"))
@@ -153,16 +184,32 @@ public class PriorityHuntTelemetry {
         case ACTIVITY -> AGENT;
         case INDICATORS -> AGENT + " OR " + ROUTER_FLOW + " OR " + DOMAIN + " OR " + HASH;
       };
+      String first = "";
+      if (selected != null) {
+        String focus = "concat(raw.source_type,':',raw.source_id)=" + sql.parameter(selected,"String");
+        if (lane == Lane.ACTIVITY) coverageScope = "(" + coverageScope + ") AND " + focus;
+        else first = "(" + focus + ") DESC,";
+      }
       String summary = signals.entrySet().stream().map(e -> ",formatDateTime(maxOrNullIf(raw.observed_at,"
           + e.getValue() + ")," + UTC_FORMAT + ") AS " + e.getKey()).collect(Collectors.joining());
+      var potential = new ArrayList<String>();
+      if (lane == Lane.ACTIVITY) potential.add(AGENT + " AND " + ACTIVITY);
+      if (lane == Lane.IP || indicatorTypes.contains("ip")) potential.add(ROUTER_FLOW + " OR " + PROCESS_NETWORK);
+      if (indicatorTypes.contains("domain")) potential.add(DOMAIN);
+      if (indicatorTypes.contains("sha256")) potential.add(HASH);
+      String eligible = potential.isEmpty() ? "0" : String.join(" OR ",potential);
       String coverage = "SELECT raw.source_type AS source_type,raw.source_id AS source_id,"
-          + "formatDateTime(max(raw.observed_at)," + UTC_FORMAT + ") AS last_at" + summary
+          + "count() AS examined,countIf(" + eligible + ") AS potential,"
+          + "countIf(" + FAILURE + ") AS failures,formatDateTime(max(raw.observed_at)," + UTC_FORMAT + ") AS last_at" + summary
           + " FROM " + table + " AS raw WHERE " + range + " AND raw.source_id!='' AND (" + coverageScope + ")"
-          + " GROUP BY raw.source_type,raw.source_id ORDER BY last_at DESC, source_id LIMIT " + (SENSOR_LIMIT + 1)
+          + " GROUP BY raw.source_type,raw.source_id ORDER BY " + first + "last_at DESC, source_id LIMIT " + (SENSOR_LIMIT + 1)
           + " BY source_type FORMAT JSONEachRow";
       var lastSeen = new HashMap<String,Instant>();
       var lastByType = new HashMap<String,Instant>();
       var lastSignal = new HashMap<String,Instant>();
+      var sourceSignals = new HashMap<String,Map<String,Instant>>();
+      long examined = 0;
+      var candidates = new ArrayList<Source>();
       var counts = new HashMap<String,Integer>();
       boolean coverageTruncated = false;
       boolean smallBlocks = indicatorTypes.contains("domain") || indicatorTypes.contains("sha256");
@@ -170,35 +217,136 @@ public class PriorityHuntTelemetry {
         String type = (String) row.get("source_type");
         Instant at = Instant.parse((String) row.get("last_at"));
         lastByType.merge(type,at,PriorityHuntTelemetry::latest);
+        String source = type + ":" + row.get("source_id");
+        var observedSignals = new HashMap<String,Instant>();
+        for (String key : signals.keySet()) {
+          if (row.get(key) instanceof String seen) {
+            Instant sample = Instant.parse(seen);
+            lastSignal.merge(key, sample, PriorityHuntTelemetry::latest);
+            observedSignals.put(key, sample);
+          }
+        }
         if (counts.merge(type,1,Integer::sum) > SENSOR_LIMIT) coverageTruncated = true;
-        else lastSeen.put(type + ":" + row.get("source_id"),at);
-        for (String key : signals.keySet())
-          if (row.get(key) instanceof String seen) lastSignal.merge(key,Instant.parse(seen),PriorityHuntTelemetry::latest);
-      }
-      var rows = new ArrayList<Map<String,Object>>();
-      boolean truncated = false;
-      if (!predicate.isEmpty()) {
-        String query = "SELECT formatDateTime(raw.observed_at," + UTC_FORMAT + ") AS at," + id + " AS id,"
-            + "raw.event_type AS event_type,raw.source_type AS source_type,raw.source_id AS source_id,"
-            + "raw.asset_uid AS observed_asset_uid," + PriorityHuntObservationFields.projection(physical,
-                indicatorTypes,lane == Lane.ACTIVITY)
-            + " FROM " + table + " AS raw WHERE " + range + " AND raw.source_id!='' AND (" + predicate + ")"
-            + " ORDER BY raw.observed_at DESC,id," + stored + " DESC LIMIT 1 BY id";
-        if (lane == Lane.ACTIVITY)
-          query = "SELECT * FROM (" + query + ") ORDER BY at DESC,id LIMIT " + (ACTIVITY_FAMILY_LIMIT + 1)
-              + " BY if(event_type IN ('process.start','process.network'),event_type,'auth')";
-        else query += " LIMIT " + (EVENT_LIMIT + 1);
-        var familyCounts = new HashMap<String,Integer>();
-        for (var row : readRows(query + " FORMAT JSONEachRow","-events",smallBlocks)) {
-          String type = (String) row.get("event_type");
-          String family = lane == Lane.ACTIVITY && type.startsWith("process.") ? type : "events";
-          if (familyCounts.merge(family,1,Integer::sum) > (lane == Lane.ACTIVITY ? ACTIVITY_FAMILY_LIMIT : EVENT_LIMIT))
-            truncated = true;
-          else rows.add(row);
+        else {
+          lastSeen.put(source, at);
+          sourceSignals.put(source, Map.copyOf(observedSignals));
+          examined += Long.parseLong(String.valueOf(row.getOrDefault("examined", 0)));
+          long count = ((Number)row.get("potential")).longValue();
+          if (count > 0 && (lane != Lane.ACTIVITY || ((Number)row.get("failures")).longValue() >= 5))
+            candidates.add(new Source(source,count));
         }
       }
-      return new PriorityHunt.Telemetry(List.copyOf(rows),truncated,lastByType.get("SECURITY_ROUTER"),
-          lastByType.get("AGENT"),Map.copyOf(lastSeen),coverageTruncated,Map.copyOf(lastSignal));
+      var events = new EventReads(lane,predicate,indicatorTypes,smallBlocks);
+      if (!predicate.isEmpty()) events.collect(candidates,selected);
+      if (coverageTruncated && !predicate.isEmpty()) events.clipped.add("*");
+      return new PriorityHunt.Telemetry(List.copyOf(events.rows),!events.clipped.isEmpty(),lastByType.get("SECURITY_ROUTER"),
+          lastByType.get("AGENT"),Map.copyOf(lastSeen),coverageTruncated,Map.copyOf(lastSignal),examined,
+          Map.copyOf(sourceSignals),Set.copyOf(events.clipped));
+    }
+
+    private final class EventReads {
+      final Lane lane;
+      final String predicate, projection;
+      final boolean smallBlocks;
+      final List<Map<String,Object>> rows = new ArrayList<>();
+      final Set<String> clipped = new LinkedHashSet<>();
+      final long deadline = System.nanoTime() + Duration.ofSeconds(45).toNanos();
+      int reads;
+
+      EventReads(Lane lane,String predicate,Set<String> types,boolean smallBlocks) {
+        this.lane = lane;
+        this.predicate = predicate;
+        this.smallBlocks = smallBlocks;
+        this.projection = PriorityHuntObservationFields.projection(physical,types,lane == Lane.ACTIVITY);
+      }
+
+      void collect(List<Source> candidates,String selected) {
+        // A targeted IOC recheck still needs observations from other Router/Agent sources to verify attribution.
+        if (selected != null) candidates.stream().filter(s -> s.key.equals(selected)).findFirst().ifPresent(focus -> {
+          readBatch(List.of(focus));
+          candidates.remove(focus);
+        });
+        // Rotate the starting source so a sustained budget limit does not always omit the same sensors.
+        // Counts before deduplication/IOC matching let small sources share one bounded query.
+        candidates.sort(Comparator.comparing(Source::key));
+        if (!candidates.isEmpty()) Collections.rotate(candidates,-Math.floorMod(minute,candidates.size()));
+        for (int start=0; start<candidates.size();) {
+          int end = start + 1;
+          long estimate = candidates.get(start).events;
+          while (end<candidates.size() && end-start<SOURCES_PER_READ && estimate+candidates.get(end).events<=EVENT_LIMIT)
+            estimate += candidates.get(end++).events;
+          readBatch(candidates.subList(start,end));
+          start = end;
+        }
+        rows.sort(Comparator.<Map<String,Object>,String>comparing(r -> (String)r.get("at")).reversed()
+            .thenComparing(r -> (String)r.get("id")));
+      }
+
+      void readBatch(List<Source> batch) {
+        if (reads >= MAX_EVENT_READS || rows.size() >= MAX_RETAINED_ROWS || System.nanoTime()-deadline>=0) {
+          clip(batch);
+          return;
+        }
+        reads++;
+        List<Map<String,Object>> response;
+        try { response = query(batch); }
+        catch (IllegalStateException e) {
+          if (Thread.currentThread().isInterrupted()) throw e;
+          splitOrClip(batch);
+          return;
+        }
+        // New rows may have arrived between coverage and the read. Never correlate a global partial page.
+        if (response.size() >= EVENT_LIMIT+4) { splitOrClip(batch); return; }
+        var bySource = new LinkedHashMap<String,List<Map<String,Object>>>();
+        var familyCounts = new HashMap<List<String>,Integer>();
+        int cap = lane == Lane.ACTIVITY ? ACTIVITY_FAMILY_LIMIT : EVENT_LIMIT;
+        for (var row : response) {
+          String key = row.get("source_type") + ":" + row.get("source_id");
+          String kind = (String)row.get("event_type");
+          String family = lane == Lane.ACTIVITY && kind.startsWith("process.") ? kind : "events";
+          if (familyCounts.merge(List.of(key,family),1,Integer::sum) > cap) clipped.add(key);
+          bySource.computeIfAbsent(key,ignored -> new ArrayList<>()).add(row);
+        }
+        bySource.forEach((key,sourceRows) -> {
+          if (rows.size()+sourceRows.size() > MAX_RETAINED_ROWS) clipped.add(key);
+          if (!clipped.contains(key)) rows.addAll(sourceRows);
+        });
+      }
+
+      private List<Map<String,Object>> query(List<Source> batch) {
+        var params = new LinkedHashMap<>(sql.statement("").parameters());
+        var refs = new ArrayList<String>();
+        for (var source : batch) {
+          String name = "source" + refs.size();
+          params.put(name,source.key);
+          refs.add("{" + name + ":String}");
+        }
+        String scope = "concat(raw.source_type,':',raw.source_id) IN (" + String.join(",",refs) + ")";
+        String filter = scope + " AND (" + predicate + ")";
+        if (lane == Lane.ACTIVITY)
+          filter += " AND (raw.asset_uid,raw.source_id) IN (SELECT raw.asset_uid,raw.source_id FROM " + table
+              + " AS raw WHERE " + range + " AND " + AGENT + " AND " + scope + " AND " + FAILURE
+              + " GROUP BY raw.asset_uid,raw.source_id HAVING count()>=5)";
+        String query = "SELECT formatDateTime(raw.observed_at," + UTC_FORMAT + ") AS at," + id + " AS id,"
+            + "raw.event_type AS event_type,raw.source_type AS source_type,raw.source_id AS source_id,"
+            + "raw.asset_uid AS observed_asset_uid," + projection + " FROM " + table + " AS raw WHERE " + range
+            + " AND " + filter + " ORDER BY raw.observed_at DESC,id," + stored + " DESC LIMIT 1 BY id";
+        String cap = lane == Lane.ACTIVITY ? (ACTIVITY_FAMILY_LIMIT+1)
+            + " BY source_type,source_id,if(event_type IN ('process.start','process.network'),event_type,'auth')"
+            : (EVENT_LIMIT+1) + " BY source_type,source_id";
+        var statement = new HuntSql.Statement("SELECT * FROM (" + query + ") ORDER BY at DESC,id LIMIT " + cap
+            + " LIMIT " + (EVENT_LIMIT+4) + " FORMAT JSONEachRow",params);
+        return smallBlocks ? storage.readSmallBlocks(statement,request+"-events") : storage.read(statement,request+"-events");
+      }
+
+      private void splitOrClip(List<Source> batch) {
+        if (batch.size() == 1) { clip(batch); return; }
+        int half = batch.size()/2;
+        readBatch(batch.subList(0,half));
+        readBatch(batch.subList(half,batch.size()));
+      }
+
+      private void clip(List<Source> batch) { batch.forEach(s -> clipped.add(s.key)); }
     }
 
     private List<Map<String,Object>> readRows(String query, String suffix, boolean smallBlocks) {

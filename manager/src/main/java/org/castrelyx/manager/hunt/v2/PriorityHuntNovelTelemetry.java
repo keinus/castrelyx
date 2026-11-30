@@ -74,14 +74,23 @@ public class PriorityHuntNovelTelemetry {
   }
 
   public Snapshot read(Instant from, Instant until, Instant asOf) {
+    return read(from,until,asOf,null);
+  }
+
+  public Snapshot read(Instant from, Instant until, Instant asOf, String source) {
     if (from == null || until == null || asOf == null || !from.isBefore(until)
         || Duration.between(from,until).compareTo(Duration.ofDays(31)) > 0)
       throw new IllegalArgumentException("조회 기간은 31일 이내여야 합니다.");
-    return new Window(from, until, asOf).read();
+    if (source == null) return new Window(from,until,asOf).read();
+    if (source.startsWith("AGENT:")) throw new IllegalArgumentException("Router 수집원만 조회할 수 있습니다.");
+    String sensor = source.startsWith("SECURITY_ROUTER:") ? source.substring("SECURITY_ROUTER:".length()) : source;
+    if (sensor.isBlank()) throw new IllegalArgumentException("Router 수집원 ID가 필요합니다.");
+    return new Window(from,until,asOf,sensor).read();
   }
 
   private final class Window {
     final Instant from, until, asOf;
+    final String sensor;
     final String table = HuntReadModel.table(storage.database());
     final boolean physical = storage.materialized();
     final String id = physical ? "raw.hunt2_id" : HuntReadModel.identity("raw");
@@ -91,9 +100,13 @@ public class PriorityHuntNovelTelemetry {
     final Set<Pair> incomplete = new HashSet<>();
 
     Window(Instant from, Instant until, Instant asOf) {
+      this(from,until,asOf,null);
+    }
+    Window(Instant from, Instant until, Instant asOf,String sensor) {
       this.from = from;
       this.until = until;
       this.asOf = asOf;
+      this.sensor = sensor;
     }
 
     Snapshot read() {
@@ -424,7 +437,8 @@ public class PriorityHuntNovelTelemetry {
         // Keeping their dependencies in one read also works before an explicit MATERIALIZE COLUMN backfill.
         return "FROM " + table + " AS raw " + (physical ? "WHERE " : "PREWHERE ") + "raw.observed_at >= " + time(start) + " AND raw.observed_at < "
             + time(end) + " AND raw.observed_at <= " + cutoff + " AND raw.source_type='SECURITY_ROUTER' AND raw.source_id!='' AND "
-            + events + (physical ? " AND " : " WHERE ") + stored + " <= " + cutoff + " AND " + ZEEK;
+            + events + (sensor == null ? "" : " AND raw.source_id=" + string(sensor))
+            + (physical ? " AND " : " WHERE ") + stored + " <= " + cutoff + " AND " + ZEEK;
       }
       List<Map<String,Object>> rows(String query,String suffix) {
         return storage.readSmallBlocks(sql.statement(query + " FORMAT JSONEachRow"),request + "-" + suffix);

@@ -39,15 +39,11 @@ final class PriorityHuntObservationFields {
       String code = field(physical,"event_code");
       fields.put("event_code",code);
       fields.put("native_event_id","coalesce(" + extra("record_id","audit_id","dedup_key") + ",'')");
-      fields.put("actor", role(code, extra("TargetUserName"),extra("SubjectUserName"),
-          "coalesce(" + extra("User") + ",nullIf(" + field(physical,"actor") + ",''),'')"));
+      fields.put("actor", accountActor(physical,code));
       fields.put("realm", role(code,extra("TargetDomainName"),extra("SubjectDomainName"),field(physical,"realm")));
       // The collector historically copied SubjectLogonId into session_id for some failed logons.
       // Keep Windows target/subject LUIDs and Sysmon LogonGuid strictly separate.
-      fields.put("session_id",role(code,extra("TargetLogonId"),extra("SubjectLogonId"),
-          "if(raw.event_type IN ('process.start','process.network'),coalesce(" + extra("LogonId") + ","
-              + "nullIf(" + extra("session_id") + ",ifNull(" + extra("LogonGuid") + ",'')),''),"
-              + field(physical,"session_id") + ")"));
+      fields.put("session_id",session(physical,code));
       fields.put("provider",field(physical,"provider"));
       fields.put("channel",field(physical,"channel"));
       fields.put("auth_target_sid","ifNull(" + extra("TargetUserSid") + ",'')");
@@ -59,6 +55,58 @@ final class PriorityHuntObservationFields {
       fields.put("sudo_run_as", "arrayElement(" + sudo + ",2)");
     }
     return fields.entrySet().stream().map(e -> e.getValue() + " AS " + e.getKey()).collect(Collectors.joining(",\n"));
+  }
+
+  private static String accountActor(boolean physical, String code) {
+    return role(code,extra("TargetUserName"),extra("SubjectUserName"),
+        "coalesce(" + extra("User") + ",nullIf(" + field(physical,"actor") + ",''),'')");
+  }
+
+  private static String session(boolean physical,String code) {
+    return role(code,extra("TargetLogonId"),extra("SubjectLogonId"),
+        "if(raw.event_type IN ('process.start','process.network')," + processSession() + ","
+            + field(physical,"session_id") + ")");
+  }
+
+  private static String processSession() {
+    return "coalesce(" + extra("LogonId") + ",nullIf(" + extra("session_id") + ",ifNull(" + extra("LogonGuid") + ",'')),'')";
+  }
+
+  static String identifiableLogin(boolean physical) {
+    String actor = accountActor(physical,field(physical,"event_code"));
+    return "raw.asset_uid!='' AND lower(trimBoth(" + actor + ")) NOT IN "
+        + "('','-','?','unknown','none','null','anonymous','anonymous logon','system','shared')";
+  }
+
+  static String linkedLogin(boolean physical) {
+    String code = field(physical,"event_code");
+    String provider = "lower(" + field(physical,"provider") + ")", channel = "lower(" + field(physical,"channel") + ")";
+    String trustedAudit = "((" + provider + "='microsoft-windows-security-auditing' AND " + channel + " IN ('','security'))"
+        + " OR (" + provider + "='' AND " + channel + "='security'))";
+    return identifiableLogin(physical) + " AND lower(" + field(physical,"outcome") + ") IN ('','success')"
+        + " AND lower(ifNull(" + extra("audit_success") + ",'')) NOT IN ('0','false','failure')"
+        + " AND (" + code + "='' OR (" + code + "='4624' AND " + trustedAudit + "))"
+        + " AND " + joinIdentifier(physical,session(physical,code),code+"='4624'");
+  }
+
+  private static String joinIdentifier(boolean physical,String value,String windowsAudit) {
+    String session = "lower(" + value + ")";
+    String guid = "lower(replaceAll(replaceAll(" + field(physical,"process_guid") + ",'{',''),'}',''))";
+    String luid = "(match(" + session + ",'^0x[0-9a-f]{1,16}$') OR accurateCastOrNull(" + session + ",'UInt64')>0)";
+    return "((" + session + " NOT IN ('','0','-','?','unknown','null','unset','4294967295',"
+        + "'00000000-0000-0000-0000-000000000000','{00000000-0000-0000-0000-000000000000}')"
+        + " AND NOT match(" + session + ",'^(0x)?0+$') AND (NOT (" + windowsAudit + ") AND NOT startsWith("
+        + session + ",'0x') OR " + luid + ")) OR (match(" + guid + ",'^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$')"
+        + " AND " + guid + "!='00000000-0000-0000-0000-000000000000'))";
+  }
+
+  static String linkedSocket(boolean physical) {
+    return "raw.asset_uid!='' AND toIPv6OrNull(" + textField(physical,"src_ip","SourceIp","IpAddress") + ") IS NOT NULL"
+        + " AND toIPv6OrNull(" + textField(physical,"dst_ip","DestinationIp") + ") IS NOT NULL"
+        + " AND " + numericField(physical,"src_port","SourcePort","UInt16") + ">0"
+        + " AND " + numericField(physical,"dst_port","DestinationPort","UInt16") + ">0"
+        + " AND lower(" + textField(physical,"protocol","Protocol") + ") IN ('tcp','udp')"
+        + " AND " + joinIdentifier(physical,processSession(),"0");
   }
 
   private static String sudoAccounts(boolean physical) {

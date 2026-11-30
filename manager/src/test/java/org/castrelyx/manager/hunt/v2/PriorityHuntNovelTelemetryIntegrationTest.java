@@ -172,6 +172,24 @@ class PriorityHuntNovelTelemetryIntegrationTest {
     assertThat(result.flows()).isEmpty();
   }
 
+  @Test void aFocusedRecheckReadsOnlyThatRoutersHistoryFlowsAndWarnings() throws Exception {
+    for (String sensor : List.of("main-edge","other-edge")) {
+      history(sensor,SRC,OTHER,1,2,3);
+      for (int i=0; i<20; i++) wire(from.plusSeconds(i*30L),sensor,SRC,DST,"wire-"+i,443,"SF");
+    }
+    warning(from.plusSeconds(35),"other-edge","zeek.notice","other-warning",Map.of("uid","wire-1","note","Scan::Address_Scan"));
+    flush();
+    var selected = reader.read(from,until,until,"SECURITY_ROUTER:main-edge");
+    assertThat(selected.sources()).containsOnlyKeys("main-edge");
+    assertThat(selected.scanned()).isEqualTo(20);
+    assertThat(selected.flows()).hasSize(20).allMatch(r -> !r.containsKey("notice_id"));
+    assertThat(PriorityHuntNovelDetector.correlate(selected.flows(),List.of(),until)).extracting(PriorityHunt.Match::priority)
+        .containsExactly("P3");
+    var other = reader.read(from,until,until,"other-edge");
+    assertThat(PriorityHuntNovelDetector.correlate(other.flows(),List.of(),until)).extracting(PriorityHunt.Match::priority)
+        .containsExactly("P2");
+  }
+
   @Test void aLateRetainedVisitCanExplainOnlyTheTrackedOriginalSourceAndBaseline() throws Exception {
     history(SENSOR,SRC,OTHER,1,2,3);
     sequence(SRC,DST);
