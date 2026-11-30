@@ -271,6 +271,43 @@ class PriorityHuntSchedulerTest {
         && c.status().equals("READY"));
   }
 
+  @Test void graduallyRechecksUnstampedCanonicalHistoryAfterLiveHuntingAndPersistsEachSlot() {
+    when(intel.load(any())).thenReturn(new PriorityHunt.Intel(List.of(),false,""));
+    Instant tick = Instant.parse("2026-11-30T16:00:00Z");
+    Instant previous = tick.minusSeconds(600);
+    ranges.save(new PriorityHuntRanges.Window(PriorityHuntScheduler.ACCOUNT_SCOPE, previous, tick.minusSeconds(60),
+        null,null,previous,PriorityHuntRanges.NORMAL_STEP,false,true,null,previous));
+    var from = ArgumentCaptor.forClass(Instant.class);
+    var until = ArgumentCaptor.forClass(Instant.class);
+    scheduler.runOnce(tick);
+    var order = inOrder(telemetry);
+    order.verify(telemetry).readActivity(eq(tick.minusSeconds(2100)),eq(tick),eq(tick));
+    order.verify(telemetry).unstampedActivity(from.capture(),until.capture(),eq(tick));
+    assertThat(from.getValue()).isAfterOrEqualTo(tick.minus(Duration.ofDays(30)));
+    assertThat(until.getValue()).isBeforeOrEqualTo(tick.minusSeconds(2100));
+    assertThat(Duration.between(from.getValue(),until.getValue())).isLessThanOrEqualTo(Duration.ofHours(6));
+    assertThat(ranges.windows().get(PriorityHuntScheduler.ACCOUNT_SCOPE).fullScheduledAt()).isEqualTo(tick);
+    scheduler.runOnce(tick.plusSeconds(60));
+    verify(telemetry, times(1)).unstampedActivity(any(),any(),any());
+    Instant next = tick.plusSeconds(600);
+    doAnswer(call -> {
+      Instant point = ((Instant)call.getArgument(0)).plusSeconds(4);
+      return new PriorityHuntTelemetry.LateWindow(point,point);
+    }).when(telemetry).unstampedActivity(any(),any(),eq(next));
+    scheduler.runOnce(next);
+    verify(telemetry).unstampedActivity(from.capture(),until.capture(),eq(next));
+    assertThat(from.getValue()).isEqualTo(until.getAllValues().getFirst());
+    Instant point = from.getValue().plusSeconds(4);
+    verify(telemetry).readActivity(eq(point.minusSeconds(1800)),eq(point.plusSeconds(1800).plusMillis(1)),eq(next));
+    Instant due = next.plusSeconds(600);
+    doThrow(new IllegalStateException("unavailable")).when(telemetry).unstampedActivity(any(),any(),eq(due));
+    scheduler.runOnce(due);
+    assertThat(ranges.windows().get(PriorityHuntScheduler.ACCOUNT_SCOPE).fullScheduledAt()).isEqualTo(next);
+    scheduler.runOnce(due.plusSeconds(60));
+    verify(telemetry).unstampedActivity(any(),any(),eq(due.plusSeconds(60)));
+    assertThat(ranges.windows().get(PriorityHuntScheduler.ACCOUNT_SCOPE).fullScheduledAt()).isEqualTo(due);
+  }
+
   @Test void aClippedLiveWindowDuringOlderReplayIsEventuallyReadInFull() {
     String scope = PriorityHuntScheduler.ACCOUNT_SCOPE;
     scheduler.runOnce(NOW);

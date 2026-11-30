@@ -39,6 +39,8 @@ public class HuntStorage {
     return config.database();
   }
 
+  String rawTable() { return config.rawTable(); }
+
   /** Metadata-only negotiation; an old or unavailable schema keeps the compatible JSON reader. */
   public boolean materialized() {
     return physicalReadEnabled && readModel(false).ready();

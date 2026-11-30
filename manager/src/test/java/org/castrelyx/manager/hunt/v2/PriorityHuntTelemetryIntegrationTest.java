@@ -22,7 +22,7 @@ class PriorityHuntTelemetryIntegrationTest {
   private final Instant end = Instant.now().truncatedTo(ChronoUnit.MILLIS).minusSeconds(1);
   private final HuntStorage storage = new HuntStorage(
       new ManagerProperties("test", "http://localhost",
-          new ManagerProperties.ClickHouse(endpoint, database, "huntqa", "huntqa-local-only", "unused")), json);
+          new ManagerProperties.ClickHouse(endpoint, database, "huntqa", "huntqa-local-only", "qa_agent_receipts")), json);
   private final PriorityHuntTelemetry reader = new PriorityHuntTelemetry(storage);
 
   @BeforeEach
@@ -284,6 +284,77 @@ class PriorityHuntTelemetryIntegrationTest {
 
   private PriorityHunt.Indicator indicator(String type, String value) {
     return new PriorityHunt.Indicator("test-" + type, value, "local", 90, end, null, null, type);
+  }
+
+  @Test
+  void aLateRawAgentReceiptReopensTheCanonicalFailureBurstWithoutAStoredAt() throws Exception {
+    long first = -3 * 86400;
+    Instant received = end.minusSeconds(12), liveFrom = end.minusSeconds(2100);
+    execute("CREATE TABLE " + database + ".qa_agent_receipts (received_at DateTime64(3,'UTC'),"
+        + "source_id String,item_kind String,event_json String) ENGINE=MergeTree ORDER BY received_at");
+    for (int i = 0; i < 5; i++) insert(first + i, "host", "AGENT", "a", "auth.login.failure",
+        Map.of("actor","alice","outcome","failure","dedup_key","attempt-" + i));
+    var asset = new org.castrelyx.manager.asset.Asset(1, "host", "Host", org.castrelyx.manager.asset.AssetType.LINUX_SERVER,
+        "", "", "", "ACTIVE", end.plusSeconds(first-10), end);
+    var bindings = List.of(new PriorityHunt.Binding("a","host",end.plusSeconds(first-10)));
+    var prior = reader.readActivity(end.plusSeconds(first-1800),end.plusSeconds(first+1800),end);
+    var weak = PriorityHuntAccountDetector.correlate(prior.rows(), List.of(asset), bindings, end).getFirst();
+    assertThat(weak.priority()).isEqualTo("P3");
+    assertThat(reader.lateActivity(end.minusSeconds(60),end,liveFrom)).isNull();
+    var target = end.plusSeconds(first+30);
+    for (var item : List.of(
+        Map.of("observed_at",target.toString(),"event_type","auth.login.success","source_type","AGENT","source_id","a"),
+        Map.of("observed_at",target.minusSeconds(3600).toString(),"event_type","inventory.state","source_type","AGENT","source_id","a"),
+        Map.of("observed_at",target.minusSeconds(7200).toString(),"event_type","process.network","source_type","SYSLOG","source_id","a"),
+        Map.of("observed_at",target.minusSeconds(7200).toString(),"event_type","process.network","source_type","AGENT","source_id","other"))) {
+      var row = Map.of("received_at",received.toString().replace('T',' ').replace("Z",""), "source_id","a","item_kind","event",
+          "event_json",json.writeValueAsString(Map.of("telemetry",Map.of("events",List.of(item)))));
+      execute("INSERT INTO " + database + ".qa_agent_receipts FORMAT JSONEachRow\n" + json.writeValueAsString(row));
+    }
+    var requested = reader.lateActivity(end.minusSeconds(60),end,liveFrom);
+    assertThat(requested).isEqualTo(new PriorityHuntTelemetry.LateWindow(target,target));
+    var pending = reader.readActivity(target.minusSeconds(1800),target.plusSeconds(1800),end);
+    assertThat(PriorityHuntAccountDetector.correlate(pending.rows(),List.of(asset),bindings,end).getFirst().priority()).isEqualTo("P3");
+    insert(first+30,"host","AGENT","a","auth.login.success",Map.of("actor","alice","outcome","success","dedup_key","canonical-login"));
+    execute("OPTIMIZE TABLE " + database + ".manager_events FINAL");
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      assertThat(reader.lateActivity(end.minusSeconds(60),received.minusMillis(1),liveFrom)).isNull();
+      var late = reader.lateActivity(end.minusSeconds(60),end,liveFrom);
+      assertThat(late).as("receipt identifies the old event time after merging legacy canonical parts").isNotNull();
+      assertThat(late.first()).isEqualTo(target);
+      assertThat(late.last()).isEqualTo(target);
+      assertThat(reader.lateActivity(end.plusMillis(1),end.plusSeconds(60),liveFrom)).isEqualTo(late);
+      var data = reader.readActivity(late.first().minusSeconds(1800),late.last().plusSeconds(1800),end);
+      var candidate = PriorityHuntAccountDetector.correlate(data.rows(),List.of(asset),bindings,end).getFirst();
+      assertThat(candidate.priority()).isEqualTo("P2");
+      assertThat(candidate.groupKey()).isEqualTo(weak.groupKey());
+      assertThat(candidate.evidence()).hasSize(6);
+      assertThat(candidate.evidence().getLast().at()).isEqualTo(target);
+      assertThat(candidate.evidence().getLast().id()).isEqualTo(data.rows().stream()
+          .filter(row -> row.get("event_type").equals("auth.login.success")).findFirst().orElseThrow().get("id"));
+    }
+  }
+
+  @Test
+  void findsOnlyRetainedUnstampedAccountActivityInOneCanonicalSliceWithoutRawReceipts() throws Exception {
+    Instant from = end.minus(Duration.ofDays(29));
+    int start = -29*86400;
+    insert(start, "host", "AGENT", "a", "auth.login.failure", Map.of("dedup_key","legacy"));
+    insert(start+15, "host", "AGENT", "a", "process.network", Map.of("stored_at", "unparseable"));
+    insert(start+30, "host", "AGENT", "a", "process.start", Map.of("stored_at",end.minusSeconds(2).toString()));
+    insert(start+35, "host", "SYSLOG", "a", "auth.login.success", Map.of());
+    insert(start+45, "host", "AGENT", "a", "system.info", Map.of());
+    insert(start+60, "host", "AGENT", "a", "auth.login.success", Map.of());
+    execute("OPTIMIZE TABLE " + database + ".manager_events FINAL");
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var exact = reader.lateActivity(end.minusSeconds(60),end,end.minusSeconds(2100));
+      assertThat(exact).isEqualTo(new PriorityHuntTelemetry.LateWindow(from.plusSeconds(30),from.plusSeconds(30)));
+      assertThat(reader.unstampedActivity(from,from.plusSeconds(60),end))
+          .isEqualTo(new PriorityHuntTelemetry.LateWindow(from,from.plusSeconds(15)));
+      assertThat(reader.unstampedActivity(from.minusSeconds(60),from,end)).isNull();
+    }
   }
 
   @Test

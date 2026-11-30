@@ -33,6 +33,7 @@ public class PriorityHuntTelemetry {
   private enum Lane { IP, INDICATORS, ACTIVITY }
   private record Source(String key,long events) {}
   private final HuntStorage storage;
+  private volatile Instant retryRawReceiptsAt = Instant.MIN;
 
   public PriorityHuntTelemetry(HuntStorage storage) { this.storage = storage; }
 
@@ -99,8 +100,14 @@ public class PriorityHuntTelemetry {
       throw new IllegalArgumentException("지원하지 않는 헌팅 수집원입니다.");
   }
 
-  /** Inclusive event-time extrema for retained Agent records that arrived after a prior scan. */
-  public record LateWindow(Instant first, Instant last) {}
+  /** Canonical event-time bounds to revisit. A raw receipt can request a lookup but supplies no case evidence. */
+  public record LateWindow(Instant first, Instant last) {
+    static LateWindow union(LateWindow left, LateWindow right) {
+      if (left == null) return right;
+      if (right == null) return left;
+      return new LateWindow(left.first.isBefore(right.first) ? left.first : right.first, latest(left.last,right.last));
+    }
+  }
 
   public LateWindow lateActivity(Instant receivedAfter, Instant asOf, Instant liveFrom) {
     if (receivedAfter == null || asOf == null || liveFrom == null || liveFrom.isAfter(asOf))
@@ -112,11 +119,49 @@ public class PriorityHuntTelemetry {
     // while the bounded stored_at interval still decides whether the record actually arrived late.
     String recentParts = "SELECT name FROM system.parts WHERE database=" + window.sql.parameter(storage.database(),"String")
         + " AND table='manager_events' AND modification_time >= " + window.time(receivedAfter.minus(Duration.ofMinutes(2)));
-    String query = "SELECT formatDateTime(minOrNull(raw.observed_at)," + UTC_FORMAT + ") AS first_at,"
-        + "formatDateTime(maxOrNull(raw.observed_at)," + UTC_FORMAT + ") AS last_at FROM " + window.table
+    String query = boundsOf("raw.observed_at") + " FROM " + window.table
         + " AS raw WHERE " + window.range + " AND " + AGENT + " AND raw.source_id!='' AND " + ACTIVITY
         + " AND raw._part IN (" + recentParts + ") AND " + window.stored + " > " + window.time(receivedAfter) + " FORMAT JSONEachRow";
-    var row = storage.read(window.sql.statement(query),window.request + "-late").getFirst();
+    LateWindow stamped = bounds(window,query,"-late");
+    if (asOf.isBefore(retryRawReceiptsAt) || storage.rawTable() == null || storage.rawTable().isBlank()) return stamped;
+    try {
+      // Logparser writes its receipt before the canonical rows. Overlap short writer delays across ticks.
+      String receipts = window.sql.parameter(storage.database(),"Identifier") + "." + window.sql.parameter(storage.rawTable(),"Identifier");
+      String source = "SELECT source_id,arrayJoin(JSONExtractArrayRaw(event_json,'telemetry','events')) AS descriptor FROM "
+          + receipts + " PREWHERE received_at > " + window.time(receivedAfter.minus(Duration.ofMinutes(2)))
+          + " AND received_at <= " + window.time(asOf) + " AND item_kind='event' AND source_id!=''";
+      String descriptors = "SELECT parseDateTime64BestEffortOrNull(JSONExtractString(descriptor,'observed_at'),3,'UTC') AS observed_at,"
+          + "JSONExtractString(descriptor,'event_type') AS event_type FROM (" + source + ")"
+          + " WHERE JSONExtractString(descriptor,'source_type')='AGENT' AND JSONExtractString(descriptor,'source_id')=source_id";
+      String raw = boundsOf("raw.observed_at") + " FROM (" + descriptors + ") AS raw WHERE " + ACTIVITY
+          + " AND raw.observed_at >= " + window.time(floor) + " AND raw.observed_at < " + window.time(liveFrom)
+          + " FORMAT JSONEachRow";
+      return LateWindow.union(stamped,bounds(window,raw,"-receipts"));
+    } catch (IllegalStateException unavailable) {
+      // Canonical-only installations or readers without raw-table access still have the rotating legacy sweep.
+      retryRawReceiptsAt = asOf.plus(Duration.ofMinutes(10));
+      return stamped;
+    }
+  }
+
+  /** One bounded event-time slice, independent of part merges, original receipt availability and writer delay. */
+  LateWindow unstampedActivity(Instant from, Instant until, Instant asOf) {
+    validateWindow(from,until,asOf);
+    var window = new Window(from,until,asOf);
+    String query = boundsOf("raw.observed_at") + " FROM " + window.table + " AS raw PREWHERE raw.observed_at >= "
+        + window.time(from) + " AND raw.observed_at < " + window.time(until)
+        + " AND " + AGENT + " AND " + ACTIVITY + " WHERE raw.source_id!='' AND "
+        + "isNull(parseDateTime64BestEffortOrNull(JSONExtractString(raw.event_json,'stored_at'),3,'UTC')) FORMAT JSONEachRow";
+    return bounds(window,query,"-unstamped");
+  }
+
+  private static String boundsOf(String field) {
+    return "SELECT formatDateTime(minOrNull(" + field + ")," + UTC_FORMAT + ") AS first_at,"
+        + "formatDateTime(maxOrNull(" + field + ")," + UTC_FORMAT + ") AS last_at";
+  }
+
+  private LateWindow bounds(Window window,String query,String suffix) {
+    var row = storage.readSmallBlocks(window.sql.statement(query),window.request + suffix).getFirst();
     return row.get("first_at") instanceof String first
         ? new LateWindow(Instant.parse(first),Instant.parse((String) row.get("last_at"))) : null;
   }

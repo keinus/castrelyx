@@ -23,6 +23,8 @@ public class PriorityHuntScheduler {
   private static final Duration WINDOW = Duration.ofMinutes(30);
   private static final Duration FRESHNESS = Duration.ofMinutes(15);
   private static final Duration LIVE_LOOKBACK = Duration.ofMinutes(35);
+  private static final Duration LEGACY_SLOT_INTERVAL = Duration.ofMinutes(10);
+  private static final int LEGACY_SLOTS = (int)(HISTORY.toSeconds()/NORMAL_STEP) + 1;
   // A warning can follow its wire by 30 minutes; retain the full periodic window on either side.
   private static final Duration NOVEL_OVERLAP = WINDOW.multipliedBy(2);
   private static final Duration NOVEL_LOOKBACK = LIVE_LOOKBACK.plus(WINDOW);
@@ -592,6 +594,31 @@ public class PriorityHuntScheduler {
     } else if (active == null && scope.activity() && floor != null && floor.isBefore(retentionFloor)) {
       incomplete = false;
       floor = null;
+    }
+    // Rotate over retained six-hour UTC slices. This also catches delayed canonical writes and installations
+    // without a raw receipt table. The persisted slot advances only after a successful probe or an expired slice.
+    if (scope.activity() && pending == null && w.fullScheduledAt() != null) {
+      long seconds = LEGACY_SLOT_INTERVAL.toSeconds();
+      long current = Math.floorDiv(now.getEpochSecond(),seconds);
+      long due = Math.max(Math.floorDiv(w.fullScheduledAt().getEpochSecond(),seconds) + 1,current - LEGACY_SLOTS + 1);
+      if (due <= current) {
+        long newestBucket = Math.floorDiv(liveFrom.minusMillis(1).getEpochSecond(),NORMAL_STEP);
+        long bucket = newestBucket - Math.floorMod(newestBucket - due,LEGACY_SLOTS);
+        Instant start = Instant.ofEpochSecond(bucket * NORMAL_STEP);
+        Instant end = start.plusSeconds(NORMAL_STEP);
+        Span slice = Span.of(later(retentionFloor,start),end.isBefore(liveFrom) ? end : liveFrom);
+        try {
+          var unstamped = slice == null ? null : telemetry.unstampedActivity(slice.from(),slice.until(),now);
+          if (unstamped != null) {
+            Span review = Span.of(later(retentionFloor,unstamped.first().minus(WINDOW)),unstamped.last().plus(WINDOW).plusMillis(1));
+            if (active == null) { active = review; step = NORMAL_STEP; }
+            else if (!active.contains(review)) pending = review;
+          }
+          fullScheduledAt = Instant.ofEpochSecond(due * seconds);
+        } catch (RuntimeException unavailable) {
+          notes.add("수신 시각이 없는 과거 계정 기록의 재검사 구간을 다음 주기에 재시도합니다.");
+        }
+      }
     }
     if (active == null) return new Replay(null, floor, finished, step, incomplete, pending, fullScheduledAt);
     before = active.until();
