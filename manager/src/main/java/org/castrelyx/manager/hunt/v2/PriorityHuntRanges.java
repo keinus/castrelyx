@@ -96,7 +96,7 @@ final class PriorityHuntRanges {
     db.update("delete from hunt_priority_windows where last_attempt_at<?",ts(w.attempt().minus(HISTORY)));
   }
 
-  record Sources(List<PriorityHunt.Binding> agents, Map<String, Instant> registered) {
+  record Sources(List<PriorityHunt.Binding> agents, Map<String, Instant> registered, Map<String,String> assets) {
     int missing(PriorityHunt.Telemetry observations, Instant from, Instant until, boolean agentsOnly) {
       int missing = 0;
       for (var source : registered.entrySet()) {
@@ -113,6 +113,8 @@ final class PriorityHuntRanges {
   Sources sources() {
     List<PriorityHunt.Binding> agents = new ArrayList<>();
     Map<String, Instant> registered = new HashMap<>();
+    Map<String, Set<String>> owners = new HashMap<>();
+    Set<String> conflicts = new HashSet<>();
     db.query("""
         select b.source_type, b.source_id, a.asset_uid, min(b.attributed_since) as bound_at,
                coalesce(o.conflicted,false) as conflicted
@@ -122,11 +124,18 @@ final class PriorityHuntRanges {
         """, (ResultSet row) -> {
       String type = row.getString("source_type"), id = row.getString("source_id");
       Instant since = instant(row, "bound_at");
-      registered.merge(type + ":" + id, since, (a, b) -> a.isBefore(b) ? a : b);
+      String key = type + ":" + id;
+      registered.merge(key, since, (a, b) -> a.isBefore(b) ? a : b);
+      owners.computeIfAbsent(key, unused -> new HashSet<>()).add(row.getString("asset_uid"));
+      if (row.getBoolean("conflicted")) conflicts.add(key);
       if (type.equals("AGENT") && !row.getBoolean("conflicted"))
         agents.add(new PriorityHunt.Binding(id, row.getString("asset_uid"), since));
     });
-    return new Sources(agents, registered);
+    Map<String,String> singleOwner = new HashMap<>();
+    owners.forEach((source,uids) -> {
+      if (uids.size() == 1 && !conflicts.contains(source)) singleOwner.put(source,uids.iterator().next());
+    });
+    return new Sources(agents, registered, singleOwner);
   }
 
   private static Timestamp ts(Instant value) {

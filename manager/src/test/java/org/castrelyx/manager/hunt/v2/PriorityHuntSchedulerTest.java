@@ -29,31 +29,37 @@ class PriorityHuntSchedulerTest {
   @Autowired PriorityHuntScheduler scheduler;
   @Autowired PriorityHuntStore store;
   @Autowired PriorityHuntRanges ranges;
+  @Autowired PriorityHuntSourceLedger ledger;
   @Autowired JdbcTemplate db;
   @MockitoBean PriorityHuntIntel intel;
   @MockitoBean PriorityHuntTelemetry telemetry;
   @MockitoBean PriorityHuntNovelTelemetry novel;
+  @MockitoBean PriorityHuntFirewall firewall;
   private static final Instant NOW = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
   private static final PriorityHunt.Indicator IOC = new PriorityHunt.Indicator(
       "local:1", "93.184.216.34", "lab", 85, NOW.minusSeconds(100), null, NOW.plusSeconds(86400));
 
   private static PriorityHunt.Telemetry healthy(Instant at, Map<String,Instant> registered) {
     Instant sample = at.minusSeconds(2);
-    return new PriorityHunt.Telemetry(List.of(), false, sample, sample, registered, false,
-        Map.of("AUTH",sample,"PROCESS_NETWORK",sample,"ROUTER_FLOW",sample,"DOMAIN",sample,"SHA256",sample));
+    var signals = Map.of("AUTH",sample,"AUTH_SESSION",sample,"PROCESS_NETWORK",sample,"ROUTER_FLOW",sample,"DOMAIN",sample,"SHA256",sample);
+    return new PriorityHunt.Telemetry(List.of(), false, sample, sample, registered, false, signals, 1L,
+        registered.keySet().stream().collect(java.util.stream.Collectors.toMap(source -> source,source -> signals)));
   }
 
   @BeforeEach
   void resetSchedule() {
     db.update("delete from hunt_priority_windows");
+    db.update("delete from hunt_priority_source_ledger");
     db.update("delete from asset_source_bindings where source_id='coverage-probe'");
     db.update("delete from assets where asset_uid='coverage-probe'");
     db.update("update hunt_priority_worker set lease_id=null, lease_until=null where id=1");
-    db.update("update hunt_priority_state set scan_status='WAITING', scan_message='', last_attempt_at=null, last_success_at=null where id=1");
+    db.update("update hunt_priority_state set scan_status='WAITING', scan_message='', last_attempt_at=null, last_success_at=null, coverage_json=null where id=1");
     when(intel.load(any())).thenReturn(new PriorityHunt.Intel(List.of(IOC), false, ""));
     when(telemetry.readActivity(any(), any(), any())).thenAnswer(c -> healthy(c.getArgument(1), Map.of()));
     when(novel.read(any(), any(), any())).thenAnswer(c ->
         new PriorityHuntNovelTelemetry.Snapshot(List.of(), false, c.getArgument(1), false));
+    when(firewall.inspect(any(), any(), any(), anyList(), anyList())).thenAnswer(c ->
+        new PriorityHuntFirewall.Snapshot(List.of(),false,c.getArgument(1),0));
     when(telemetry.readIndicators(any(), any(), any(), anyList())).thenAnswer(call -> {
       Instant end = call.getArgument(1);
       return healthy(end, Map.of());
@@ -66,7 +72,37 @@ class PriorityHuntSchedulerTest {
     verify(telemetry, times(4)).readIndicators(any(), any(), any(), anyList());
     assertThat(store.list(null).status()).isEqualTo("PARTIAL");
     assertThat(store.list(null).lastSuccessAt()).isEqualTo(NOW.plusSeconds(60));
-    assertThat(db.queryForObject("select count(*) from hunt_priority_windows where scope_id not in (?,?)", Integer.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE)).isOne();
+    assertThat(db.queryForObject("select count(*) from hunt_priority_windows where scope_id not in (?,?,?)", Integer.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE)).isOne();
+  }
+
+  @Test void firstAccountCycleIncludesYesterdayAndStoresAnActualLiveInterval() {
+    scheduler.runOnce(NOW);
+    var floor = db.queryForObject("select replay_floor from hunt_priority_windows where scope_id=?",
+        java.sql.Timestamp.class, PriorityHuntScheduler.ACCOUNT_SCOPE);
+    assertThat(floor).isNotNull();
+    assertThat(floor.toInstant()).isEqualTo(NOW.minus(Duration.ofDays(1)));
+    assertThat(db.queryForObject("select coverage_json from hunt_priority_state where id=1", String.class))
+        .contains(NOW.minus(Duration.ofMinutes(35)).toString());
+    for (String id : List.of(PriorityHuntScheduler.FIREWALL_SCOPE,PriorityHuntScheduler.NOVEL_SCOPE)) {
+      var checkpoint = ranges.windows().get(id);
+      assertThat(checkpoint.floor()).isEqualTo(NOW.minus(Duration.ofDays(1)));
+      assertThat(checkpoint.before()).isBefore(NOW);
+    }
+  }
+
+  @Test void reportsWhichSourceCouldCompleteTheAccountHuntWhenAnotherHasOnlyAuthentication() {
+    var seen = NOW.minusSeconds(5);
+    var live = new PriorityHunt.Telemetry(List.of(),false,null,seen,Map.of("AGENT:a",seen,"AGENT:b",seen),false,
+        Map.of("AUTH",seen,"AUTH_SESSION",seen,"PROCESS_NETWORK",seen),27L,
+        Map.of("AGENT:a",Map.of("AUTH",seen,"AUTH_SESSION",seen,"PROCESS_NETWORK",seen),"AGENT:b",Map.of("AUTH",seen)));
+    doReturn(live).when(telemetry).readActivity(any(),eq(NOW),eq(NOW));
+    scheduler.runOnce(NOW);
+    var lane = store.latestScan().coverage().stream().filter(c -> c.detector().equals("ACCOUNT_SEQUENCE")).findFirst().orElseThrow();
+    assertThat(lane.status()).isEqualTo("PARTIAL");
+    assertThat(lane.examined()).isEqualTo(27L);
+    assertThat(lane.matches()).isZero();
+    assertThat(lane.sources()).anyMatch(s -> s.source().equals("AGENT:a") && s.status().equals("READY"))
+        .anyMatch(s -> s.source().equals("AGENT:b") && s.status().equals("PARTIAL") && s.message().contains("프로세스"));
   }
 
   @Test void checksForNewPeriodicRouterDestinationsWithoutAnyConfiguredIoc() {
@@ -75,6 +111,30 @@ class PriorityHuntSchedulerTest {
     assertThat(store.list(null).coverage()).anyMatch(c -> c.detector().equals("NEW_DESTINATION_PERIODIC") && c.status().equals("READY"));
     verify(novel).read(NOW.minus(Duration.ofMinutes(65)), NOW, NOW);
     verify(intel).load(NOW);
+  }
+
+  @Test void retriesOnlyTheDeferredSourceAfterTheLiveReadsAndIncludesItsCorrelationContext() {
+    var start = NOW.minus(Duration.ofHours(4));
+    var end = start.plus(Duration.ofMinutes(4));
+    String sensor = "AGENT:busy-source";
+    ledger.record(PriorityHuntScheduler.ACCOUNT_SCOPE,NOW.minusSeconds(60),List.of(new PriorityHunt.Coverage(
+        "ACCOUNT_SEQUENCE","PARTIAL","조회 한도",end,start,end,12L,null,
+        List.of(new PriorityHunt.SourceCoverage(sensor,"test-host","PARTIAL",end,"조회 한도")))));
+    doReturn(healthy(end,Map.of(sensor,end))).when(telemetry).readActivity(any(),any(),any(),eq(sensor));
+    scheduler.runOnce(NOW);
+    var ordered = inOrder(telemetry);
+    ordered.verify(telemetry).readActivity(NOW.minus(Duration.ofMinutes(35)),NOW,NOW);
+    ordered.verify(telemetry).readActivity(start.minus(Duration.ofMinutes(30)),end.plus(Duration.ofMinutes(30)),NOW,sensor);
+    assertThat(ledger.retry(PriorityHuntScheduler.ACCOUNT_SCOPE,NOW.plusSeconds(61))).isNull();
+  }
+
+  @Test void configuredStopKeepsTheLastCompletedScanTimeVisible() {
+    scheduler.runOnce(NOW);
+    scheduler.reportDisabled();
+    var stopped = store.latestScan();
+    assertThat(stopped.status()).isEqualTo("DISABLED");
+    assertThat(stopped.lastSuccessAt()).isEqualTo(NOW);
+    assertThat(stopped.coverage()).allMatch(lane -> "DISABLED".equals(lane.status()));
   }
 
   @Test void reportsLimitedNovelCoverageAndRetriesAnInterruptedCatchupWithoutBlockingLiveHunting() {
@@ -97,7 +157,7 @@ class PriorityHuntSchedulerTest {
 
   @Test void failingReadsPreserveTheCheckpointAndReportFailure() {
     scheduler.runOnce(NOW);
-    var before = db.queryForMap("select live_until, replay_before from hunt_priority_windows where scope_id not in (?,?)", PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE);
+    var before = db.queryForMap("select live_until, replay_before from hunt_priority_windows where scope_id not in (?,?,?)", PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE);
     doThrow(new IllegalStateException("private details")).when(telemetry).readIndicators(any(),any(),any(),anyList());
     scheduler.runOnce(NOW.plusSeconds(120));
     var failed = store.list(null);
@@ -105,7 +165,7 @@ class PriorityHuntSchedulerTest {
     assertThat(failed.coverage()).anyMatch(c -> c.detector().equals("IOC_OBSERVATION") && c.status().equals("FAILED"));
     assertThat(failed.lastSuccessAt()).isEqualTo(NOW.plusSeconds(120));
     assertThat(failed.message()).doesNotContain("private details");
-    assertThat(db.queryForMap("select live_until, replay_before from hunt_priority_windows where scope_id not in (?,?)", PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE)).isEqualTo(before);
+    assertThat(db.queryForMap("select live_until, replay_before from hunt_priority_windows where scope_id not in (?,?,?)", PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE)).isEqualTo(before);
   }
 
   @Test void scansAccountActivityEvenWithoutIndicatorsOrAlarms() {
@@ -150,6 +210,7 @@ class PriorityHuntSchedulerTest {
     doThrow(new IllegalStateException("sensitive SQL")).when(telemetry).readActivity(any(), any(), any());
     doThrow(new IllegalStateException("sensitive SQL")).when(telemetry).readIndicators(any(), any(), any(), anyList());
     doThrow(new IllegalStateException("sensitive SQL")).when(novel).read(any(), any(), any());
+    doThrow(new IllegalStateException("sensitive SQL")).when(firewall).inspect(any(),any(),any(),anyList(),anyList());
     scheduler.runOnce(later.plusSeconds(30));
     assertThat(store.list(null).status()).isEqualTo("FAILED");
     assertThat(store.list(null).message()).doesNotContain("sensitive SQL");
@@ -178,8 +239,8 @@ class PriorityHuntSchedulerTest {
     scheduler.runOnce(NOW.plusSeconds(60));
     verify(telemetry, times(2)).readIndicators(any(), any(), eq(NOW), eq(List.of(domain)));
     verify(telemetry, times(2)).readIndicators(any(), any(), eq(NOW.plusSeconds(60)), eq(List.of(hash)));
-    assertThat(db.queryForObject("select count(*) from hunt_priority_windows where scope_id not in (?,?)", Integer.class,
-        PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE)).isEqualTo(2);
+    assertThat(db.queryForObject("select count(*) from hunt_priority_windows where scope_id not in (?,?,?)", Integer.class,
+        PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE)).isEqualTo(2);
   }
 
   @Test void lateAccountRecordsTriggerReplayWithoutAnIocOrAnAnalyst() {
@@ -226,8 +287,8 @@ class PriorityHuntSchedulerTest {
     scheduler.runOnce(next.plusSeconds(60));
     verify(telemetry).readIndicators(eq(NOW.minus(Duration.ofMinutes(35))),eq(NOW),eq(next.plusSeconds(60)),eq(indicators));
     assertThat(store.list(null).coverage()).anyMatch(c -> c.detector().equals("IOC_OBSERVATION") && c.status().equals("READY"));
-    assertThat(db.queryForObject("select full_scheduled_at from hunt_priority_windows where scope_id not in (?,?)", java.sql.Timestamp.class,
-        PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE).toInstant()).isEqualTo(NOW);
+    assertThat(db.queryForObject("select full_scheduled_at from hunt_priority_windows where scope_id not in (?,?,?)", java.sql.Timestamp.class,
+        PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE).toInstant()).isEqualTo(NOW);
   }
 
   @Test void shortCatchupIncludesTheFullScenarioWindowBeforePreviousSuccess() {
@@ -243,7 +304,7 @@ class PriorityHuntSchedulerTest {
     doReturn(new PriorityHunt.Telemetry(List.of(), false, padding, padding)).when(telemetry)
         .readIndicators(any(), eq(end), eq(NOW), anyList());
     scheduler.runOnce(NOW);
-    assertThat(db.queryForObject("select replay_incomplete from hunt_priority_windows where scope_id not in (?,?)", Boolean.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE)).isTrue();
+    assertThat(db.queryForObject("select replay_incomplete from hunt_priority_windows where scope_id not in (?,?,?)", Boolean.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE)).isTrue();
   }
 
   @Test void missingHistoricalCoverageRemainsVisibleWhenTheLiveWindowIsHealthy() {
@@ -258,7 +319,7 @@ class PriorityHuntSchedulerTest {
 
     assertThat(store.list(null).status()).isEqualTo("PARTIAL");
     assertThat(store.list(null).message()).contains("과거 구간").doesNotContain("소급 분석하고");
-    assertThat(db.queryForObject("select replay_incomplete from hunt_priority_windows where scope_id not in (?,?)", Boolean.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE)).isTrue();
+    assertThat(db.queryForObject("select replay_incomplete from hunt_priority_windows where scope_id not in (?,?,?)", Boolean.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE)).isTrue();
   }
 
   @Test void sensorCoverageCapDoesNotReportTheEventWindowAsUnusable() {
@@ -283,7 +344,7 @@ class PriorityHuntSchedulerTest {
     scheduler.runOnce(NOW);
 
     assertThat(store.list(null).status()).isEqualTo(alreadyBound ? "PARTIAL" : "READY");
-    assertThat(db.queryForObject("select replay_incomplete from hunt_priority_windows where scope_id not in (?,?)", Boolean.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE)).isEqualTo(alreadyBound);
+    assertThat(db.queryForObject("select replay_incomplete from hunt_priority_windows where scope_id not in (?,?,?)", Boolean.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE)).isEqualTo(alreadyBound);
   }
 
   @Test void largeIndicatorSetsRotateSoEachDestinationIsAnalyzed() {
@@ -298,7 +359,7 @@ class PriorityHuntSchedulerTest {
     verify(telemetry).readIndicators(any(), eq(NOW.plusSeconds(60)), eq(NOW.plusSeconds(60)), second.capture());
     assertThat(first.getValue()).hasSize(100).doesNotContainAnyElementsOf(second.getValue());
     assertThat(second.getValue()).hasSize(1);
-    assertThat(db.queryForObject("select count(*) from hunt_priority_windows where scope_id not in (?,?)", Integer.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE)).isEqualTo(2);
+    assertThat(db.queryForObject("select count(*) from hunt_priority_windows where scope_id not in (?,?,?)", Integer.class, PriorityHuntScheduler.ACCOUNT_SCOPE, PriorityHuntScheduler.NOVEL_SCOPE, PriorityHuntScheduler.FIREWALL_SCOPE)).isEqualTo(2);
   }
 
   @Test void conflictedAgentStillCountsForCoverageAndCannotIdentifyAnEndpoint() {

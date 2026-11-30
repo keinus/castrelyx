@@ -30,20 +30,30 @@ public class PriorityHuntStore {
   private final ObjectMapper json;
   private final HuntWorkspace workspace;
   private final SecurityIncidentPublication incidents;
+  private final HuntFollowUps followUps;
   private final Clock clock;
   private final Duration staleAfter;
 
-  public PriorityHuntStore(JdbcTemplate db, ObjectMapper json, HuntWorkspace workspace, SecurityIncidentPublication incidents, Clock clock,
+  public PriorityHuntStore(JdbcTemplate db, ObjectMapper json, HuntWorkspace workspace, SecurityIncidentPublication incidents, HuntFollowUps followUps, Clock clock,
       @Value("${manager.hunt.priority-interval-ms:60000}") long intervalMillis) {
     this.db = db;
     this.json = json;
     this.workspace = workspace;
     this.incidents = incidents;
+    this.followUps = followUps;
     this.clock = clock;
     this.staleAfter = Duration.ofMillis(Math.max(60000L, intervalMillis)).multipliedBy(3);
   }
 
   private record State(String status, String message, Instant attempt, Instant success, List<Coverage> coverage) {}
+
+  @Transactional
+  public void markDisabled() {
+    State previous = state(true);
+    var message = "이 Manager에서 자동 위협 헌팅이 중지되어 있습니다.";
+    var lanes = previous.coverage().stream().map(lane -> lane.withState("DISABLED",message,lane.lastObservationAt())).toList();
+    db.update("update hunt_priority_state set scan_status='DISABLED',scan_message=?,coverage_json=? where id=1",message,encode(lanes));
+  }
 
   private State state(boolean lock) {
     return db.queryForObject(
@@ -64,11 +74,18 @@ public class PriorityHuntStore {
     };
     if (evaluated || "DELAYED".equals(scan.status())) {
       var openings = new LinkedHashMap<String, Match>();
+      var touched = new LinkedHashMap<String, Match>();
       for (Match match : scan.matches()) {
-        if (!match.lastSeenAt().isBefore(cutoff)) saveEpisode(match, at, openings);
+        if (!match.lastSeenAt().isBefore(cutoff)) saveEpisode(match, at, openings, touched);
       }
       openings.forEach((id, match) -> incidents.openOrRefresh(id, match, encode(match), at));
+      touched.forEach((id,match) -> {
+        String detector = "IP_PERIODIC".equals(match.detectionKind()) ? "IOC_OBSERVATION" : match.detectionKind();
+        var checked = scan.measurements().stream().filter(c -> detector.equals(c.detector())).toList();
+        followUps.record(id,match,at,checked);
+      });
     }
+    if (previous.attempt() == null || !at.isBefore(previous.attempt())) followUps.finish(at,scan.measurements());
     Instant success = evaluated ? latest(at, previous.success()) : previous.success();
     if (previous.attempt() == null || !at.isBefore(previous.attempt())) {
       db.update("update hunt_priority_state set scan_status=?,scan_message=?,last_attempt_at=?,last_success_at=?,coverage_json=? where id=1",
@@ -92,14 +109,16 @@ public class PriorityHuntStore {
     boolean unavailable = Set.of("FAILED","WAITING","NEEDS_CONFIGURATION").contains(scan.status());
     for (Coverage lane : old)
       result.put(lane.detector(), unavailable
-          ? new Coverage(lane.detector(),scan.status(),"이번 실행에서 입력 상태를 확인하지 못했습니다.",lane.lastObservationAt())
+          ? new Coverage(lane.detector(),scan.status(),"이번 실행에서 입력 상태를 확인하지 못했습니다.",lane.lastObservationAt()).withSuccess(lane.lastSuccessAt())
           : lane);
     for (Coverage lane : scan.coverage()) {
       var previous = result.get(lane.detector());
       Instant observation = lane.lastObservationAt();
       if (previous != null && previous.lastObservationAt() != null)
         observation = latest(previous.lastObservationAt(), observation);
-      result.put(lane.detector(), new Coverage(lane.detector(), lane.status(), lane.message(), observation));
+      var updated = lane.withState(lane.status(), lane.message(), observation);
+      if (previous != null && previous.lastSuccessAt() != null) updated = updated.withSuccess(latest(previous.lastSuccessAt(),lane.lastSuccessAt()));
+      result.put(lane.detector(), updated);
     }
     return List.copyOf(result.values());
   }
@@ -113,13 +132,14 @@ public class PriorityHuntStore {
   private void purgeBefore(Instant cutoff) {
     db.update("delete from hunt_priority_cases where merged_into is null and last_seen_at<?",
         Timestamp.from(cutoff));
+    followUps.expire(cutoff);
   }
 
   private static final String GROUP_MEMBER = """
       exists(select 1 from hunt_priority_groups g where g.case_id=c.id and g.group_key=? and g.detector=?)
       """;
 
-  private void saveEpisode(Match incoming, Instant at, Map<String, Match> openings) {
+  private void saveEpisode(Match incoming, Instant at, Map<String, Match> openings, Map<String, Match> touched) {
     var roots = new LinkedHashMap<String,Item>();
     var groupMatches = db.query(
         "select c.*, " + GROUP_MEMBER + " as known_member from hunt_priority_cases c where c.merged_into is null "
@@ -148,22 +168,41 @@ public class PriorityHuntStore {
       overlapping.addAll(db.query(base + "not exists(select 1 from hunt_priority_groups g where g.case_id=c.id) order by c.last_seen_at desc,c.id limit 100",
           (rs,n) -> storedItem(rs), params.subList(0,3).toArray()));
       for (Item item : overlapping)
-        if (!incoming.detectionKind().equals(item.match().detectionKind()) && strongLink(incoming, item.match()))
+        if ((!incoming.detectionKind().equals(item.match().detectionKind()) || sameAccount(incoming,item.match()))
+            && strongLink(incoming, item.match()))
           roots.put(item.id(), item);
+    }
+    if ("ACCOUNT_SEQUENCE".equals(incoming.detectionKind()) && !keys.isEmpty()) {
+      var params = new ArrayList<Object>(List.of(Timestamp.from(incoming.firstSeenAt()),Timestamp.from(incoming.lastSeenAt())));
+      params.addAll(keys);
+      String markers = String.join(",",Collections.nCopies(keys.size(),"?"));
+      var overlapping = db.query("select c.* from hunt_priority_cases c where c.merged_into is null "
+          + "and c.last_seen_at>=? and c.first_seen_at<=? and exists(select 1 from hunt_priority_origins o "
+          + "where o.case_id=c.id and o.origin_key in (" + markers + "))",(rs,n) -> storedItem(rs),params.toArray());
+      for (var item : overlapping) if (sameAccount(incoming,item.match())) roots.put(item.id(),item);
     }
     var ordered = roots.values().stream().sorted(Comparator.comparing((Item item) -> item.match().firstSeenAt())
         .thenComparing(Item::id)).toList();
+    boolean contradicts = "AMBIGUOUS".equals(incoming.attribution()) || confirmed(incoming) && ordered.stream()
+        .anyMatch(root -> confirmed(root.match()) && !root.match().assetUid().equals(incoming.assetUid()));
+    String dispute = contradicts ? disputeKey(incoming) : null;
+    if (dispute != null && ordered.size() == 1 && confirmed(ordered.getFirst().match())
+        && !db.queryForList("select case_id from hunt_priority_disputes where case_id=? and evidence_key=? and resolved_at is not null",
+            String.class,ordered.getFirst().id(),dispute).isEmpty()) return;
     var matches = new ArrayList<Match>();
     ordered.forEach(root -> matches.add(root.match()));
     matches.add(incoming);
-    Match combined = combine(matches);
+    Match combined = combine(matches,ordered,at);
     String id = ordered.isEmpty() ? UUID.randomUUID().toString() : ordered.getFirst().id();
+    touched.put(id,combined);
     if (roots.isEmpty()) {
       db.update("insert into hunt_priority_cases(id,group_key,first_seen_at,last_seen_at,priority,asset_key,match_json,flow_ids_json,change_reason,changed_at) values(?,?,?,?,?,?,?,?,?,?)",
           id, combined.groupKey(), Timestamp.from(combined.firstSeenAt()), Timestamp.from(combined.lastSeenAt()),
           combined.priority(), scopeKey(combined), encode(combined), encode(combined.flowIds()), confirmed(combined) ? "영향 자산 최초 탐지" : "최초 탐지", Timestamp.from(at));
       group(id, incoming.groupKey(), incoming.detectionKind());
       indexOrigins(id, combined);
+      if (dispute != null) rememberDispute(id,dispute);
+      if ("AMBIGUOUS".equals(combined.attribution())) rememberEndpoints(id,matches);
       incidents.reconcile(openings, id, ordered, incoming, combined);
       return;
     }
@@ -175,12 +214,28 @@ public class PriorityHuntStore {
     if (confirmed(combined) && !confirmed(old.match())) reason = "영향 자산 확인";
     if (combined.priority().compareTo(old.match().priority()) < 0)
       reason = reason == null ? "우선순위 상승" : "영향 자산 확인 · 우선순위 상승";
+    if ("AMBIGUOUS".equals(combined.attribution()) && !"AMBIGUOUS".equals(old.match().attribution())) reason = "자산 귀속 재검토";
+    if ("P2".equals(old.match().priority()) && "P3".equals(combined.priority())
+        && PriorityHuntNovelDetector.KIND.equals(combined.detectionKind())) reason = "이전 방문 확인";
+    if (reason == null && combined.evidence().stream().anyMatch(e -> !old.match().evidence().contains(e))) reason = "새 근거 확인";
     if (reason != null) db.update("update hunt_priority_cases set change_reason=?,changed_at=? where id=?", reason,
         Timestamp.from(latest(at, old.changedAt())), id);
     group(id, old.match().groupKey(), old.match().detectionKind());
     group(id, incoming.groupKey(), incoming.detectionKind());
     indexOrigins(id, combined);
     for (var root : ordered.subList(1, ordered.size())) {
+      touched.remove(root.id());
+      followUps.merge(root.id(),id);
+      var disputes = db.queryForList("select evidence_key,resolved_at from hunt_priority_disputes where case_id=?",root.id());
+      for (var row : disputes) db.update("""
+          insert into hunt_priority_disputes(case_id,evidence_key,resolved_at) values(?,?,?)
+          on duplicate key update resolved_at=case when resolved_at is null or values(resolved_at) is null then null
+            else least(resolved_at,values(resolved_at)) end
+          """,id,row.get("evidence_key"),row.get("resolved_at"));
+      db.update("delete from hunt_priority_disputes where case_id=?",root.id());
+      var previousOrigins = db.queryForList("select origin_key from hunt_priority_disputed_origins where case_id=?",String.class,root.id());
+      for (String origin : previousOrigins) rememberEndpoint(id,origin);
+      db.update("delete from hunt_priority_disputed_origins where case_id=?",root.id());
       group(id, root.match().groupKey(), root.match().detectionKind());
       db.query("select group_key,detector from hunt_priority_groups where case_id=?", (rs,n) -> List.of(rs.getString(1),rs.getString(2)), root.id())
           .forEach(member -> group(id, member.getFirst(), member.getLast()));
@@ -190,7 +245,43 @@ public class PriorityHuntStore {
       db.update("update hunt_priority_cases set merged_into=? where merged_into=?", id, root.id());
       db.update("update hunt_priority_cases set merged_into=?,asset_key=null,match_json=null,flow_ids_json=null where id=?", id, root.id());
     }
+    if (dispute != null && "AMBIGUOUS".equals(combined.attribution())) rememberDispute(id,dispute);
+    if ("AMBIGUOUS".equals(combined.attribution())) rememberEndpoints(id,matches);
+    if (confirmed(combined) && ordered.stream().anyMatch(root -> "AMBIGUOUS".equals(root.match().attribution())))
+      db.update("update hunt_priority_disputes set resolved_at=? where case_id=? and resolved_at is null",Timestamp.from(at),id);
     incidents.reconcile(openings, id, ordered, incoming, combined);
+  }
+
+  private String disputeKey(Match match) {
+    var observations = direct(match).stream().map(Origin::digest).sorted().toList();
+    var conflicts = match.evidence().stream().filter(e -> "asset.binding.conflict".equals(e.kind())
+        && "COUNTEREVIDENCE".equals(e.relation())).map(Evidence::originId).distinct().sorted().toList();
+    return HuntWorkspace.hash(encode(List.of(match.groupKey(),match.detectionKind(),match.attribution(),
+        Objects.toString(match.assetUid(),""),new TreeSet<>(match.candidateAssets()),observations,conflicts)));
+  }
+
+  private void rememberDispute(String caseId,String key) {
+    db.update("insert into hunt_priority_disputes(case_id,evidence_key) values(?,?) on duplicate key update resolved_at=null",caseId,key);
+  }
+
+  private static List<String> endpointOrigins(Match match) {
+    return match.evidence().stream().filter(e -> "DIRECT".equals(e.relation()) && "process.network".equals(e.kind()))
+        .map(e -> new Origin(e.source(),e.originId(),e.at()).digest()).distinct().toList();
+  }
+
+  private void rememberEndpoint(String caseId,String key) {
+    db.update("insert into hunt_priority_disputed_origins(case_id,origin_key) values(?,?) on duplicate key update origin_key=values(origin_key)",caseId,key);
+  }
+
+  private void rememberEndpoints(String caseId,List<Match> matches) {
+    matches.stream().flatMap(m -> endpointOrigins(m).stream()).distinct().forEach(key -> rememberEndpoint(caseId,key));
+  }
+
+  private boolean newEndpointProof(Item root,Match incoming) {
+    var known = db.queryForList("select origin_key from hunt_priority_disputed_origins where case_id=?",String.class,root.id());
+    if (!known.isEmpty()) return endpointOrigins(incoming).stream().anyMatch(key -> !known.contains(key));
+    return incoming.evidence().stream().anyMatch(e -> "DIRECT".equals(e.relation()) && "process.network".equals(e.kind())
+        && e.at().isAfter(root.match().lastSeenAt()));
   }
 
   private Item storedItem(ResultSet rs) throws SQLException {
@@ -220,7 +311,7 @@ public class PriorityHuntStore {
 
   private void indexOrigins(String id, Match match) {
     db.update("delete from hunt_priority_origins where case_id=?", id);
-    if (confirmed(match)) {
+    if (confirmed(match) || "ACCOUNT_SEQUENCE".equals(match.detectionKind())) {
       for (Origin origin : direct(match))
         db.update("insert into hunt_priority_origins(case_id,origin_key) values(?,?)", id, origin.digest());
     }
@@ -242,6 +333,7 @@ public class PriorityHuntStore {
   }
 
   private static boolean strongLink(Match a, Match b) {
+    if (sameAccount(a,b)) return !Collections.disjoint(direct(a),direct(b));
     if (a.firstSeenAt().isAfter(b.lastSeenAt()) || b.firstSeenAt().isAfter(a.lastSeenAt())
         || incompatible(a.sourceIp(), b.sourceIp()) || incompatible(a.destinationIp(), b.destinationIp())
         || (Objects.equals(a.subjectType(), b.subjectType()) && incompatible(a.subject(), b.subject()))) return false;
@@ -261,6 +353,14 @@ public class PriorityHuntStore {
     return a != null && !a.isBlank() && b != null && !b.isBlank() && !a.equals(b);
   }
 
+  private static boolean sameAccount(Match a, Match b) {
+    return "ACCOUNT_SEQUENCE".equals(a.detectionKind()) && a.detectionKind().equals(b.detectionKind())
+        && a.subject() != null && a.subject().equals(b.subject()) && a.observer() != null && a.observer().equals(b.observer())
+        && (confirmed(a) && confirmed(b) ? a.assetUid().equals(b.assetUid())
+            : !Collections.disjoint(a.flowIds(),b.flowIds()))
+        && !Collections.disjoint(direct(a),direct(b));
+  }
+
   private static boolean indicator(Evidence item) {
     return item.kind().startsWith("indicator.");
   }
@@ -273,7 +373,7 @@ public class PriorityHuntStore {
     }
   }
 
-  private Match combine(List<Match> matches) {
+  private Match combine(List<Match> matches, List<Item> roots, Instant at) {
     var distinctAssets = new HashSet<String>();
     var flowIds = new LinkedHashSet<String>();
     var evidence = new TreeMap<String, Map<EvidenceKey, Evidence>>();
@@ -286,11 +386,21 @@ public class PriorityHuntStore {
     Instant first = matches.getFirst().firstSeenAt(), last = matches.getFirst().lastSeenAt();
     Match best = matches.getFirst();
     for (Match match : matches) if (stronger(match,best)) best = match;
+    Match incoming = matches.getLast();
+    boolean freshProof = confirmed(incoming) && "P1".equals(incoming.priority())
+        && ("IP_PERIODIC".equals(incoming.detectionKind()) || PriorityHuntAccountDetector.verifiedP1(incoming))
+        && !roots.isEmpty() && roots.stream().allMatch(root -> {
+          Match old = root.match();
+          if (!"AMBIGUOUS".equals(old.attribution())) return confirmed(old) && incoming.assetUid().equals(old.assetUid());
+          return incoming.detectionKind().equals(old.detectionKind()) && incoming.groupKey().equals(old.groupKey())
+              && at.isAfter(root.changedAt()) && newEndpointProof(root,incoming);
+        });
     for (Match match : matches) {
-      reasons.addAll(match.reasons());
+      if (!freshProof || !"AMBIGUOUS".equals(match.attribution())) reasons.addAll(match.reasons());
       candidates.addAll(match.candidateAssets());
       if (confirmed(match)) distinctAssets.add(match.assetUid());
-      conflict |= match.gaps().contains(PriorityHuntCorrelator.ATTRIBUTION_CONFLICT) || "AMBIGUOUS".equals(match.attribution());
+      if (!freshProof || match == incoming)
+        conflict |= match.gaps().contains(PriorityHuntCorrelator.ATTRIBUTION_CONFLICT) || "AMBIGUOUS".equals(match.attribution());
       if (match.firstSeenAt().isBefore(first)) first = match.firstSeenAt();
       last = latest(last, match.lastSeenAt());
       // Periodic units are qualifying wire connections, account units are chain events. A related
@@ -326,34 +436,47 @@ public class PriorityHuntStore {
     if (matches.stream().anyMatch(match -> match.gaps().contains(EVIDENCE_GAP))) gaps.add(EVIDENCE_GAP);
     if (truncated) gaps.add(FLOW_COUNT_GAP);
     var sample = new ArrayList<Evidence>();
+    int sampleLimit = "FIREWALL_ACCESS".equals(best.detectionKind()) ? 24 : 8;
     for (var byId : evidence.values()) {
       var items = byId.values().stream().sorted(Comparator.comparing(Evidence::at).thenComparing(Evidence::id)).toList();
-      if (items.size() <= 8) sample.addAll(items);
+      if (items.size() <= sampleLimit) sample.addAll(items);
       else {
         // Keep the strongest window's corroborating evidence together, including its matching wire event.
         var retained = new LinkedHashSet<Evidence>();
         if (indicator(items.getFirst())) retained.add(items.getLast());
         for (Evidence item : best.evidence()) {
           Evidence resolved = byId.get(EvidenceKey.of(item));
-          if (item.kind().equals(items.getFirst().kind()) && resolved != null && retained.size() < 8) retained.add(resolved);
+          if (item.kind().equals(items.getFirst().kind()) && resolved != null && retained.size() < sampleLimit) retained.add(resolved);
         }
-        for (int i = 0; retained.size() < 8 && i < items.size(); i++) {
+        for (int i = 0; retained.size() < sampleLimit && i < items.size(); i++) {
           retained.add(items.get(i));
-          if (retained.size() < 8) retained.add(items.get(items.size() - i - 1));
+          if (retained.size() < sampleLimit) retained.add(items.get(items.size() - i - 1));
         }
         sample.addAll(retained);
         gaps.add(EVIDENCE_GAP);
       }
     }
-    return new Match(best.groupKey(), revoke ? "자산 귀속 재확인이 필요한 조사 후보" : best.title(),
+    boolean explained = PriorityHuntNovelDetector.KIND.equals(best.detectionKind()) && matches.stream().allMatch(m ->
+        PriorityHuntNovelDetector.KIND.equals(m.detectionKind()) && incoming.groupKey().equals(m.groupKey())
+            && Objects.equals(incoming.observer(),m.observer()) && Objects.equals(incoming.sourceIp(),m.sourceIp())
+            && Objects.equals(incoming.destinationIp(),m.destinationIp()))
+        && sample.stream().anyMatch(e -> "activity.explained".equals(e.kind()) && "COUNTEREVIDENCE".equals(e.relation())
+            && Objects.equals(incoming.observer(),e.source()) && e.at().isBefore(incoming.firstSeenAt()));
+    var combined = new Match(best.groupKey(), revoke ? "자산 귀속 재확인이 필요한 조사 후보" : best.title(),
         conflict ? null : best.assetUid(), conflict ? null : best.assetName(),
         best.sourceIp(), best.destinationIp(), best.observer(),
-        conflict ? "P2" : best.priority(), conflict ? "MEDIUM" : best.confidence(),
+        conflict && "P1".equals(best.priority()) ? "P2" : best.priority(), conflict && "P1".equals(best.priority()) ? "MEDIUM" : best.confidence(),
         first, last, Math.max(minCount, flowIds.size()),
         revoke ? List.of("관측 근거는 있으나 영향 자산을 단일 자산으로 확정할 수 없습니다.") : List.copyOf(reasons),
         List.copyOf(gaps), List.copyOf(sample), List.copyOf(flowIds), best.detectionKind(), best.subjectType(),
         best.subject(), conflict ? "AMBIGUOUS" : best.attribution(),
         confirmed(best) && !conflict ? List.of() : candidates.stream().sorted().limit(32).toList());
+    if (!explained) return combined;
+    return new Match(combined.groupKey(),"기존 방문 목적지의 주기적 통신",combined.assetUid(),combined.assetName(),
+        combined.sourceIp(),combined.destinationIp(),combined.observer(),"P3","LOW",first,last,combined.flowCount(),
+        List.of("같은 센서와 출발지에서 이 목적지의 이전 방문을 확인했습니다."),List.of(),
+        sample.stream().filter(e -> !PriorityHuntNovelDetector.BASELINE.equals(e.kind())).toList(),combined.flowIds(),
+        combined.detectionKind(),combined.subjectType(),combined.subject(),combined.attribution(),combined.candidateAssets());
   }
 
   private static int relationRank(Evidence evidence) {
@@ -376,8 +499,23 @@ public class PriorityHuntStore {
   }
 
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-  public PriorityHunt.Queue list(String assetUid) {
+  public PriorityHunt.Queue latestScan() {
     State state = state(false);
+    String status = state.status(), message = state.message();
+    List<Coverage> coverage = state.coverage();
+    if (Set.of("READY", "PARTIAL").contains(status) && state.attempt() != null
+        && Duration.between(state.attempt(), clock.instant()).compareTo(staleAfter) > 0) {
+      status = "DELAYED";
+      message += " 자동 분석 갱신 지연 · 마지막 실행 시각을 확인하세요.";
+      coverage = coverage.stream().map(lane -> Set.of("PARTIAL","READY").contains(lane.status())
+          ? lane.withState("DELAYED","자동 분석 갱신 지연",lane.lastObservationAt()) : lane).toList();
+    }
+    return new PriorityHunt.Queue(status, message, state.attempt(), state.success(), List.of(), coverage);
+  }
+
+  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+  public PriorityHunt.Queue list(String assetUid) {
+    var state = latestScan();
     boolean scoped = assetUid != null && !assetUid.isBlank();
     Instant now = clock.instant();
     Timestamp cutoff = Timestamp.from(now.minus(RETENTION));
@@ -387,23 +525,15 @@ public class PriorityHuntStore {
         (rs, n) -> new Item(rs.getString("id"), decode(rs.getString("match_json")), List.of(), rs.getString("change_reason"), instant(rs,"changed_at")),
         scoped ? new Object[]{cutoff, assetKey(assetUid)} : new Object[]{cutoff});
     String status = state.status(), message = state.message();
-    List<Coverage> coverage = state.coverage();
-    if (Set.of("READY", "PARTIAL").contains(status) && state.attempt() != null
-        && Duration.between(state.attempt(), now).compareTo(staleAfter) > 0) {
-      status = "DELAYED";
-      message += " 자동 분석 갱신 지연 · 마지막 실행 시각을 확인하세요.";
-      coverage = coverage.stream().map(lane -> Set.of("PARTIAL","READY").contains(lane.status())
-          ? new Coverage(lane.detector(),"DELAYED","자동 분석 갱신 지연",lane.lastObservationAt()) : lane).toList();
-    }
     if (rows.size() > LIST_LIMIT) message += " 우선순위와 최근 관측 시각 기준 상위 " + LIST_LIMIT + "건만 표시합니다.";
     var visible = rows.subList(0, Math.min(rows.size(), LIST_LIMIT));
     var linked = visible.stream().map(item -> new Item(item.id(), item.match(), visible.stream()
         .filter(other -> !item.id().equals(other.id()) && related(item.match(), other.match()))
         .limit(8).map(Item::id).toList(), item.changeReason(), item.changedAt())).toList();
-    return new PriorityHunt.Queue(status, message, state.attempt(), state.success(), linked, coverage);
+    return new PriorityHunt.Queue(status, message, state.lastAttemptAt(), state.lastSuccessAt(), linked, state.coverage());
   }
 
-  private static boolean related(Match a, Match b) {
+  static boolean related(Match a, Match b) {
     if (a.lastSeenAt().plus(EPISODE_GAP).isBefore(b.firstSeenAt()) || b.lastSeenAt().plus(EPISODE_GAP).isBefore(a.firstSeenAt())) return false;
     if (confirmed(a) && confirmed(b) && a.assetUid().equals(b.assetUid())) return true;
     return Set.of("ip","domain","sha256","tls_fingerprint").contains(a.subjectType())

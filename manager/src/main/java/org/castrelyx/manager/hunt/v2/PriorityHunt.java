@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** Evidence shared by the background detector, the durable queue and investigation handoff. */
 public final class PriorityHunt {
@@ -28,7 +29,17 @@ public final class PriorityHunt {
   }
   public record Telemetry(List<Map<String, Object>> rows, boolean truncated,
                           Instant lastRouterAt, Instant lastAgentAt, Map<String, Instant> sourceLastSeen,
-                          boolean coverageTruncated, Map<String, Instant> signalLastSeen) {
+                          boolean coverageTruncated, Map<String, Instant> signalLastSeen,
+                          Long examined, Map<String, Map<String,Instant>> sourceSignals, Set<String> clippedSources) {
+    public Telemetry(List<Map<String,Object>> rows, boolean truncated, Instant lastRouterAt, Instant lastAgentAt,
+                     Map<String,Instant> sourceLastSeen, boolean coverageTruncated, Map<String,Instant> signalLastSeen,
+                     Long examined, Map<String,Map<String,Instant>> sourceSignals) {
+      this(rows,truncated,lastRouterAt,lastAgentAt,sourceLastSeen,coverageTruncated,signalLastSeen,examined,sourceSignals,Set.of());
+    }
+    public Telemetry(List<Map<String,Object>> rows, boolean truncated, Instant lastRouterAt, Instant lastAgentAt,
+                     Map<String,Instant> sourceLastSeen, boolean coverageTruncated, Map<String,Instant> signalLastSeen) {
+      this(rows, truncated, lastRouterAt, lastAgentAt, sourceLastSeen, coverageTruncated, signalLastSeen, null, Map.of());
+    }
     public Telemetry(List<Map<String, Object>> rows, boolean truncated, Instant lastRouterAt, Instant lastAgentAt,
                      Map<String, Instant> sourceLastSeen, boolean coverageTruncated) {
       this(rows, truncated, lastRouterAt, lastAgentAt, sourceLastSeen, coverageTruncated, Map.of());
@@ -102,7 +113,7 @@ public final class PriorityHunt {
       boolean confirmed = "CONFIRMED".equals(status);
       boolean lostConfirmation = !confirmed && "CONFIRMED".equals(attribution);
       return new Match(groupKey, title, confirmed ? uid : null, confirmed ? name : null, sourceIp, destinationIp, observer,
-          lostConfirmation ? "P2" : priority, lostConfirmation ? "MEDIUM" : confidence, firstSeenAt, lastSeenAt,
+          lostConfirmation && "P1".equals(priority) ? "P2" : priority, lostConfirmation && "P1".equals(priority) ? "MEDIUM" : confidence, firstSeenAt, lastSeenAt,
           flowCount, append(reasons, reason), append(gaps, gap), evidence, flowIds, detectionKind, subjectType,
           subject, status, candidates);
     }
@@ -114,8 +125,36 @@ public final class PriorityHunt {
       return result;
     }
   }
-  public record Coverage(String detector, String status, String message, Instant lastObservationAt) {}
-  public record Scan(String status, String message, List<Match> matches, List<Coverage> coverage) {
+  public record SourceCoverage(String source, String assetUid, String status, Instant lastObservationAt, String message) {}
+  public record Coverage(String detector, String status, String message, Instant lastObservationAt,
+                         Instant from, Instant until, Long examined, Long matches, List<SourceCoverage> sources,
+                         Instant lastSuccessAt, @JsonIgnore List<String> indicatorKeys) {
+    public Coverage {
+      sources = sources == null ? List.of() : List.copyOf(sources);
+      indicatorKeys = indicatorKeys == null ? List.of() : List.copyOf(indicatorKeys);
+    }
+    public Coverage(String detector, String status, String message, Instant lastObservationAt) {
+      this(detector, status, message, lastObservationAt, null, null, null, null, List.of());
+    }
+    public Coverage(String detector, String status, String message, Instant lastObservationAt, Instant from,
+                    Instant until, Long examined, Long matches, List<SourceCoverage> sources) {
+      this(detector, status, message, lastObservationAt, from, until, examined, matches, sources,
+          "READY".equals(status) ? until : null,List.of());
+    }
+    Coverage withState(String state, String detail, Instant observed) {
+      return new Coverage(detector, state, detail, observed, from, until, examined, matches, sources,lastSuccessAt,indicatorKeys);
+    }
+    Coverage withSuccess(Instant success) {
+      return new Coverage(detector,status,message,lastObservationAt,from,until,examined,matches,sources,success,indicatorKeys);
+    }
+    Coverage withIndicators(List<String> checked) {
+      return new Coverage(detector,status,message,lastObservationAt,from,until,examined,matches,sources,lastSuccessAt,checked);
+    }
+  }
+  public record Scan(String status, String message, List<Match> matches, List<Coverage> coverage, List<Coverage> measurements) {
+    public Scan(String status, String message, List<Match> matches, List<Coverage> coverage) {
+      this(status,message,matches,coverage,coverage);
+    }
     public Scan(String status, String message, List<Match> matches) { this(status, message, matches, List.of()); }
   }
   public record Item(String id, Match match, List<String> relatedCaseIds, String changeReason, Instant changedAt) {
