@@ -361,6 +361,24 @@ public final class PriorityHuntCorrelator {
         || a == 203 && second == 0 && third == 113);
   }
 
+  /** Input is a canonical IPv6 string (including IPv4-mapped literals) or NULL. */
+  static String localTrafficSql(String normalized) {
+    return "arrayExists(cidr -> isIPAddressInRange(ifNull(" + normalized + ",'::'),cidr),"
+        + "['fe80::/10','ff00::/8','::ffff:169.254.0.0/112','::ffff:224.0.0.0/100','::ffff:255.255.255.255/128'])";
+  }
+
+  static String publicDestinationSql(String normalized) {
+    String ip = "ifNull(" + normalized + ",'::')";
+    // Keep non-routable groups out before the per-window candidate limit, including mapped IPv4.
+    return "((isIPAddressInRange(" + ip + ",'2000::/3') OR isIPAddressInRange(" + ip + ",'::ffff:0:0/96'))"
+        + " AND NOT arrayExists(cidr -> isIPAddressInRange(" + ip + ",cidr),"
+        + "['2001::/23','2001:db8::/32','2002::/16','3fff::/20',"
+        + "'::ffff:0.0.0.0/104','::ffff:10.0.0.0/104','::ffff:100.64.0.0/106','::ffff:127.0.0.0/104',"
+        + "'::ffff:169.254.0.0/112','::ffff:172.16.0.0/108','::ffff:192.0.0.0/120','::ffff:192.0.2.0/120',"
+        + "'::ffff:192.88.99.0/120','::ffff:192.168.0.0/112','::ffff:198.18.0.0/111','::ffff:198.51.100.0/120',"
+        + "'::ffff:203.0.113.0/120','::ffff:224.0.0.0/99']))";
+  }
+
   static InetAddress address(String literal) {
     if (literal == null || literal.length() > 45 || literal.indexOf('%') >= 0
         || !(InetAddressUtils.isIPv4(literal) || InetAddressUtils.isIPv6(literal)

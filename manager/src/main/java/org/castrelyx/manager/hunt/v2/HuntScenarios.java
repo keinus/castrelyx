@@ -36,7 +36,8 @@ public class HuntScenarios {
   private static final String DNS = "event_type IN ('zeek.dns','suricata.dns')";
   private static final String PROC = "event_type='process.start'";
   private static final String OUT =
-      "dst_ip!='' AND NOT (startsWith(dst_ip,'10.') OR startsWith(dst_ip,'192.168.') OR match(dst_ip,'^172\\.(1[6-9]|2[0-9]|3[01])\\.') OR startsWith(dst_ip,'127.') OR startsWith(dst_ip,'169.254.') OR startsWith(lower(dst_ip),'fe80:') OR startsWith(lower(dst_ip),'fc') OR startsWith(lower(dst_ip),'fd') OR startsWith(lower(dst_ip),'ff') OR dst_ip='::1')";
+      "dst_ip!='' AND NOT (startsWith(dst_ip,'10.') OR startsWith(dst_ip,'192.168.') OR match(dst_ip,'^172\\.(1[6-9]|2[0-9]|3[01])\\.') OR startsWith(dst_ip,'127.') OR startsWith(dst_ip,'169.254.') OR startsWith(lower(dst_ip),'fe80:') OR startsWith(lower(dst_ip),'fc') OR startsWith(lower(dst_ip),'fd') OR startsWith(lower(dst_ip),'ff') OR dst_ip='::1')"
+          + " AND NOT " + PriorityHuntCorrelator.localTrafficSql("toString(toIPv6OrNull(dst_ip))");
 
   public HuntScenarios() {
     add(

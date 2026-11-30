@@ -10,6 +10,12 @@ import org.springframework.stereotype.Component;
 /** Resolves authenticated Zeek notice ancestry using the producer's native, sensor-local connection UID. */
 @Component
 public class PriorityHuntRouterNotices {
+  private static final List<String> SENSOR_NOTICES = List.of(
+      "CaptureLoss::Too_Little_Traffic", "CaptureLoss::Too_Much_Loss", "PacketFilter::Dropped_Packets");
+  static boolean sensorNotice(String name) { return SENSOR_NOTICES.contains(name); }
+  static String sensorNoticeSql(String name) {
+    return "(" + name + " IN ('" + String.join("','", SENSOR_NOTICES) + "'))";
+  }
   private static final Duration SPAN = Duration.ofMinutes(30);
   private static final int MAX_REFERENCES = 256;
   public static final String LIMITED = "Router 경보 원본 대조는 실행 구간별 대표 연결 256개까지 확인했습니다.";
@@ -94,10 +100,12 @@ public class PriorityHuntRouterNotices {
                argMinIf(proof_id,tuple(raw.observed_at,proof_id),raw.event_type='zeek.notice') AS notice_id,
                formatDateTime(minIf(raw.observed_at,raw.event_type='zeek.notice'),'%%Y-%%m-%%dT%%H:%%i:%%S.%%fZ','UTC') AS notice_at
         FROM %s AS raw WHERE raw.source_type='SECURITY_ROUTER' AND raw.event_type IN ('zeek.conn','zeek.notice')
+          AND (raw.event_type='zeek.conn' OR NOT %s)
           AND raw.observed_at<=%s AND %s<=%s AND (%s)
         GROUP BY raw.source_id,native_uid HAVING parent_count=1 AND countIf(raw.event_type='zeek.notice')>0
         LIMIT %d FORMAT JSONEachRow
-        """.formatted(id,HuntReadModel.table(storage.database()),time(sql,asOf),stored,time(sql,asOf),
+        """.formatted(id,HuntReadModel.table(storage.database()),sensorNoticeSql("JSONExtractString(raw.event_json,'raw','data','note')"),
+            time(sql,asOf),stored,time(sql,asOf),
             String.join(" OR ",predicates),refs.size());
     var scopes = new HashSet<Connection>();
     refs.forEach(entry -> scopes.add(entry.getKey()));

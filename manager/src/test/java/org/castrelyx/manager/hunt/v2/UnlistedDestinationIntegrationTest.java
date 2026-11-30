@@ -87,7 +87,7 @@ class UnlistedDestinationIntegrationTest {
   }
 
   @Test
-  void queuesOneP2OnlyAfterAnUnlistedPeriodicDestinationHasItsOwnRouterWarning() throws Exception {
+  void recordsUnlistedPeriodicDestinationsAndPromotesOnlyTheOneWithItsOwnRouterWarning() throws Exception {
     Instant first = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(720);
     Instant middle = first.plusSeconds(300);
     db.update("insert into assets(asset_uid,name,asset_type) values(?,'QA router','ROUTER')", ROUTER_ASSET);
@@ -109,13 +109,17 @@ class UnlistedDestinationIntegrationTest {
     rows.add(warning(warningAt, "familiar-warning", "uid-familiar-10", FAMILIAR, 43010));
     rows.add(warning(warningAt, "wrong-uid-warning", "uid-with-no-connection", UNLINKED, 44010));
     insert(rows);
-    assertThat(completedCycleAfter(Instant.now()).cases()).isEmpty();
+    completedCycleAfter(Instant.now());
+    var observationIds = db.queryForList("select id from hunt_priority_cases where priority='P3'", String.class);
+    assertThat(observationIds).hasSize(2);
+    assertNoPage();
 
     String warning = warning(warningAt, "candidate-warning", "uid-candidate-10", NEW, 42010);
     insert(List.of(warning));
-    var cases = completedCycleAfter(Instant.now()).cases();
+    var cases = completedCycleAfter(Instant.now()).cases().stream().filter(c -> c.match().priority().equals("P2")).toList();
     assertThat(cases).as("Priority queue with no configured IOC").hasSize(1);
     var item = cases.getFirst();
+    assertThat(observationIds).contains(item.id());
     var match = item.match();
     assertThat(match.detectionKind()).isEqualTo("NEW_DESTINATION_PERIODIC");
     assertThat(match.priority()).isEqualTo("P2");
@@ -150,13 +154,14 @@ class UnlistedDestinationIntegrationTest {
     insert(rows);
     var replay = completedCycleAfter(Instant.now());
     assertThat(clickHouse("SELECT count() FROM " + DATABASE + ".manager_events").strip()).isEqualTo("138");
-    assertThat(replay.cases()).singleElement().satisfies(replayed -> {
+    assertThat(replay.cases()).filteredOn(c -> c.match().priority().equals("P2")).singleElement().satisfies(replayed -> {
       assertThat(replayed.id()).isEqualTo(item.id());
       assertThat(replayed.match().priority()).isEqualTo("P2");
       assertThat(replayed.match().flowCount()).isEqualTo(21);
       assertThat(replayed.match().evidence()).containsExactlyInAnyOrderElementsOf(match.evidence());
     });
-    assertThat(db.queryForObject("select count(*) from hunt_priority_cases", Integer.class)).isOne();
+    assertThat(db.queryForObject("select count(*) from hunt_priority_cases", Integer.class)).isEqualTo(2);
+    assertThat(db.queryForObject("select count(*) from hunt_priority_cases where priority='P3'", Integer.class)).isOne();
     assertNoPage();
   }
 

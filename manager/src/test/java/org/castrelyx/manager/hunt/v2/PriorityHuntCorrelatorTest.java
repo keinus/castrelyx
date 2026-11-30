@@ -99,22 +99,38 @@ class PriorityHuntCorrelatorTest {
     assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(IOC), AS_OF)).isEmpty();
   }
 
-  @Test void novelDestinationRequiresAWarningOnAnEstablishedFlowWithinTheQualifyingEpisode() {
+  @Test void anUncorroboratedPeriodicDestinationRemainsAnObservationUntilItsOwnWarningArrives() {
     var rows = regular(20);
-    assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEmpty();
+    var observed = PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF);
+    assertThat(observed).singleElement().satisfies(m -> {
+      assertThat(m.priority()).isEqualTo("P3");
+      assertThat(m.flowCount()).isEqualTo(20);
+      assertThat(m.evidence()).extracting(PriorityHunt.Evidence::kind).containsOnly("zeek.conn");
+      assertThat(m.gaps()).anyMatch(g -> g.contains("경고"));
+    });
     var outside = flow(21, 3590);
     warn(outside);
     rows.add(outside);
-    assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEmpty();
+    assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEqualTo(observed);
     warn(rows.get(3));
     rows.get(3).put("connection_state", "REJ");
     assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEmpty();
     rows.get(3).put("connection_state", "SF");
     rows.get(3).put("notice_at", AS_OF.plusSeconds(1).toString());
-    assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEmpty();
+    assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEqualTo(observed);
     rows.get(3).put("notice_at", rows.get(3).get("at"));
     rows.get(3).put("notice_kind", "process.network");
-    assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEmpty();
+    assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEqualTo(observed);
+    rows.get(3).put("notice_kind", "zeek.notice");
+    for (var name : List.of("CaptureLoss::Too_Little_Traffic", "CaptureLoss::Too_Much_Loss", "PacketFilter::Dropped_Packets")) {
+      rows.get(3).put("notice_name", name);
+      assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).isEqualTo(observed);
+    }
+    rows.get(3).put("notice_name", "Scan::Address_Scan");
+    assertThat(PriorityHuntNovelDetector.correlate(rows, List.of(), AS_OF)).singleElement().satisfies(m -> {
+      assertThat(m.groupKey()).isEqualTo(observed.getFirst().groupKey());
+      assertThat(m.priority()).isEqualTo("P2");
+    });
   }
 
   @Test

@@ -54,6 +54,8 @@ class PriorityHuntNovelTelemetryIntegrationTest {
     }
     wire(from.plusSeconds(300), SENSOR, SRC, DST, "mirror-with-another-uid", 443, "SF");
     wire(from.plusSeconds(300), SENSOR, SRC, DST, "wire-10", 443, "SF").put("flow_id","generic-flow-id");
+    warning(from.plusSeconds(301), SENSOR, "zeek.notice","sensor-health",
+        Map.of("uid","wire-10","note","PacketFilter::Dropped_Packets"));
     warning(from.plusSeconds(302), SENSOR, "zeek.weird", "real-warning",
         Map.of("uid","wire-10","name","bad_TCP_checksum","msg","private display message"));
     warning(from.plusSeconds(302), SENSOR, "zeek.weird", "real-warning", Map.of("uid","wire-10","name","bad_TCP_checksum"));
@@ -73,6 +75,7 @@ class PriorityHuntNovelTelemetryIntegrationTest {
       var result = reader.read(from, until, until);
       assertThat(result.limited()).isFalse();
       assertThat(result.historyMissing()).isFalse();
+      assertThat(result.sensorNotices()).isOne();
       assertThat(result.lastRouterAt()).isEqualTo(until.minusMillis(4));
       assertThat(result.flows()).hasSize(20);
       assertThat(result.flows()).extracting(r -> r.get("connection_uid"))
@@ -113,6 +116,112 @@ class PriorityHuntNovelTelemetryIntegrationTest {
     assertThat(result.historyMissing()).isTrue();
   }
 
+  @Test void discoversPublicPeriodicDestinationsWithoutIocOrSecurityWarningsAndExcludesLocalTrafficInBothSchemas() throws Exception {
+    history(SENSOR, SRC, OTHER, 1, 2, 3);
+    sequence(SRC, OTHER);
+    sequence(SRC, DST);
+    for (String local : List.of("224.0.0.251","::ffff:224.0.0.251","ff02::fb","169.254.7.7","febf::9","255.255.255.255"))
+      for (int i = 0; i < 20; i++)
+        add(from.plusSeconds(60 + i * 30L), "SECURITY_ROUTER", SENSOR, "zeek.conn", local + i,
+            Map.of("uid",local + i,"id.orig_h",SRC,"id.resp_h",local,"id.orig_p",5353,"id.resp_p",5353,
+                "conn_state","SF","proto","udp","local_orig",true));
+    warning(from.plusSeconds(61), SENSOR, "zeek.notice", "sensor-only",
+        Map.of("conn",Map.of("uid","seq-"+SRC+"-"+DST+"-0"),"note","CaptureLoss::Too_Little_Traffic"));
+    flush();
+
+    for (boolean physical : List.of(false, true)) {
+      if (physical) {
+        execute(HuntReadModel.install(database,storage.readModel(true)));
+        assertThat(storage.readModel(true).ready()).isTrue();
+      }
+      var data = reader.read(from, until, until);
+      assertThat(data.limited()).isFalse();
+      assertThat(data.historyMissing()).isFalse();
+      assertThat(data.scanned()).isEqualTo(160);
+      assertThat(data.sensorNotices()).isOne();
+      assertThat(data.excludedLocal()).isEqualTo(120);
+      assertThat(data.sources()).containsExactlyEntriesOf(Map.of(SENSOR,from.plusSeconds(630)));
+      assertThat(data.flows()).hasSize(20).allSatisfy(flow ->
+          assertThat(flow).containsEntry("dst_ip",DST).doesNotContainKey("notice_id"));
+      assertThat(PriorityHuntNovelDetector.correlate(data.flows(), List.of(), until))
+          .extracting(PriorityHunt.Match::priority).containsExactly("P3");
+      var indicator = new PriorityHunt.Indicator("qa-ip",DST,"fixture",80,from,null,null);
+      var known = PriorityHuntCorrelator.correlate(data.flows(),List.of(indicator),List.of(),List.of(),until);
+      assertThat(new PriorityHuntRouterNotices(storage).enrich(known,data.flows(),until)).singleElement().satisfies(m -> {
+        assertThat(m.priority()).isEqualTo("P2");
+        assertThat(m.evidence()).extracting(PriorityHunt.Evidence::kind).contains("indicator.ip","zeek.conn").doesNotContain("zeek.notice");
+      });
+      var scenarios = new HuntScenarios();
+      var query = new HuntQuery(from,until,null,"","event_type","count",100,null);
+      var statement = scenarios.compile(scenarios.require("D01"),query,until,Map.of(),new HuntSql(database,Map.of(),physical));
+      assertThat(storage.readSmallBlocks(statement,"hunt-" + UUID.randomUUID() + "-test"))
+          .extracting(r -> r.get("dst_ip")).containsExactlyInAnyOrder(OTHER,DST);
+    }
+  }
+
+  @Test void captureLossWithNoWireStillSurfacesAsSensorCoverage() throws Exception {
+    var seen = until.minusSeconds(15);
+    for (int i = 0; i < 2; i++)
+      warning(seen,SENSOR,"zeek.notice","sensor-health",Map.of("note","CaptureLoss::Too_Little_Traffic"));
+    flush();
+    var result = reader.read(from,until,until);
+    assertThat(result.scanned()).isZero();
+    assertThat(result.lastRouterAt()).isNull();
+    assertThat(result.sources()).isEmpty();
+    assertThat(result.sensorNotices()).isOne();
+    assertThat(result.flows()).isEmpty();
+  }
+
+  @Test void aLateRetainedVisitCanExplainOnlyTheTrackedOriginalSourceAndBaseline() throws Exception {
+    history(SENSOR,SRC,OTHER,1,2,3);
+    sequence(SRC,DST);
+    var late = wire(from.minus(2,ChronoUnit.DAYS),SENSOR,SRC,DST,"prior-visit",80,"SF");
+    late.put("stored_at",until.plusSeconds(1).toString());
+    sequence(SRC,"8.8.8.8");
+    wire(from.minusSeconds(5),"another",SRC,"8.8.8.8","other-sensor",443,"SF");
+    wire(from.minusSeconds(5),SENSOR,"fd01::9","8.8.8.8","other-host",443,"SF");
+    wire(from.minus(8,ChronoUnit.DAYS),SENSOR,SRC,"8.8.8.8","old",443,"SF");
+    wire(from.minusSeconds(3),SENSOR,SRC,"8.8.8.8","attempt",443,"S0");
+    flush();
+    var original = PriorityHuntNovelDetector.correlate(reader.read(from,until,until).flows(),List.of(),until);
+    assertThat(original).hasSize(2).allMatch(m -> m.priority().equals("P3"));
+    assertThat(reader.explainPriorVisits(original,until)).isEmpty();
+    for (boolean physical : List.of(false, true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      var checked = reader.explainPriorVisits(original,until.plusSeconds(1));
+      assertThat(checked).singleElement().satisfies(m -> {
+        var initial = original.stream().filter(c -> c.destinationIp().equals(m.destinationIp())).findFirst().orElseThrow();
+        assertThat(m.groupKey()).isEqualTo(initial.groupKey());
+        assertThat(m.firstSeenAt()).isEqualTo(initial.firstSeenAt());
+        assertThat(m.evidence()).filteredOn(e -> e.relation().equals("COUNTEREVIDENCE")).singleElement().satisfies(e -> {
+          assertThat(e.kind()).isEqualTo("activity.explained");
+          assertThat(e.id()).matches("[0-9a-f]{64}");
+          assertThat(e.at()).isEqualTo(from.minus(2,ChronoUnit.DAYS));
+          assertThat(e.originId()).isEqualTo(SENSOR + ":" + e.id() + ":" + e.at());
+        });
+      });
+      assertThat(reader.explainPriorVisits(checked,until.plusSeconds(2))).isEmpty();
+    }
+  }
+
+  @Test void receiptTimeSelectsOldConnectionAndSecurityNoticeButSkipsHealthAndExpiredHistory() throws Exception {
+    var after = until.minusSeconds(10);
+    var old = from.minus(5,ChronoUnit.DAYS);
+    wire(old,SENSOR,SRC,DST,"old-wire",443,"SF").put("stored_at",after.plusMillis(1).toString());
+    warning(old.plusSeconds(30),SENSOR,"zeek.notice","security",Map.of("uid","old-wire","note","Scan::Address_Scan"))
+        .put("stored_at",until.toString());
+    warning(old.minusSeconds(10),SENSOR,"zeek.notice","health",Map.of("uid","old-wire","note","CaptureLoss::Too_Little_Traffic"))
+        .put("stored_at",until.toString());
+    wire(old.minusSeconds(100),SENSOR,SRC,DST,"already-received",443,"SF").put("stored_at",after.toString());
+    wire(from.minus(24,ChronoUnit.DAYS),SENSOR,SRC,DST,"outside-baseline-retention",443,"SF").put("stored_at",until.toString());
+    wire(old.plusSeconds(40),SENSOR,SRC,DST,"future-stored",443,"SF").put("stored_at",until.plusMillis(1).toString());
+    flush();
+    for (boolean physical : List.of(false,true)) {
+      if (physical) { execute(HuntReadModel.install(database,storage.readModel(true))); storage.readModel(true); }
+      assertThat(reader.late(after,until,from)).isEqualTo(new PriorityHuntTelemetry.LateWindow(old,old.plusSeconds(30)));
+    }
+  }
+
   @Test void nativeEvidenceRequiresAnAuthenticatedUniqueParentWithinThirtyMinutesAndAsOf() throws Exception {
     history(SENSOR, SRC, OTHER, 1, 2, 3);
     sequence(SRC,DST);
@@ -134,7 +243,7 @@ class PriorityHuntNovelTelemetryIntegrationTest {
     warning(until,SENSOR,"zeek.notice","at-end",Map.of("uid","unwarned","note","unsafe name / or message"));
     flush();
     var result = reader.read(from,until,until);
-    assertThat(result.flows()).isEmpty();
+    assertThat(result.flows()).noneMatch(f -> f.containsKey("notice_id"));
     assertThat(result.limited()).isFalse();
     assertThat(result.historyMissing()).isFalse();
     var wider = reader.read(from,until.plusSeconds(20),until.plusSeconds(20));

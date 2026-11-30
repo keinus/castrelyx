@@ -6,22 +6,28 @@ import java.util.*;
 import java.util.stream.Collectors;
 import org.springframework.stereotype.Component;
 
-/** Reads complete, warning-linked Router flow groups before consulting the same source's retained history. */
+/** Discovers repeated Router services, checks retained source history, and reads complete novel groups. */
 @Component
 public class PriorityHuntNovelTelemetry {
-  public record Snapshot(List<Map<String,Object>> flows, boolean limited, Instant lastRouterAt, boolean historyMissing) {}
+  public record Snapshot(List<Map<String,Object>> flows, boolean limited, Instant lastRouterAt, boolean historyMissing,
+                         long scanned, long sensorNotices, long excludedLocal, Map<String,Instant> sources) {
+    public Snapshot(List<Map<String,Object>> flows, boolean limited, Instant lastRouterAt, boolean historyMissing) {
+      this(flows,limited,lastRouterAt,historyMissing,flows.size(),0,0,Map.of());
+    }
+  }
 
   private record Pair(String sensor, String src, String dst) {}
   private record Service(int port, String protocol) {}
   private record Parent(String id, Instant at, String uid) {}
-  private record Warning(String id, Instant at, String kind, String name, Service service) {}
-  private record Candidate(Pair pair, Map<Parent,Warning> warnings) {}
+  private record Warning(String id, Instant at, String kind, String name) {}
+  private record Candidate(Pair pair, Set<Service> services, Map<Parent,Warning> warnings) {}
   private record Source(String sensor, String src) {}
   private record History(int days, Set<String> destinations) {}
+  private record Tracked(PriorityHunt.Match match, Instant start, Instant end) {}
   private static final Duration PARENT_WINDOW = Duration.ofMinutes(30);
   private static final Duration BASELINE = Duration.ofDays(7);
   private static final int MIN_DAYS = 3, MIN_FLOWS = 20;
-  private static final int PAIRS = 32, WARNED_PARENTS = 64, FLOWS_PER_PAIR = 1024;
+  private static final int PAIRS = 32, SERVICES_PER_PAIR = 32, WARNED_PARENTS = 64, FLOWS_PER_PAIR = 1024;
   private static final String UTC_FORMAT = "'%Y-%m-%dT%H:%i:%S.%fZ','UTC'";
   private static final String ESTABLISHED = "('SF','S1','S2','S3','RSTO','RSTR')";
   // The authenticated Router producer exports Zeek's native record under raw.data.
@@ -36,6 +42,36 @@ public class PriorityHuntNovelTelemetry {
   private final HuntStorage storage;
 
   public PriorityHuntNovelTelemetry(HuntStorage storage) { this.storage = storage; }
+
+  public List<PriorityHunt.Match> explainPriorVisits(List<PriorityHunt.Match> tracked, Instant asOf) {
+    if (tracked.size() > PAIRS) throw new IllegalArgumentException("한 번에 확인할 신규 목적지 사례가 너무 많습니다.");
+    var scopes = new ArrayList<Tracked>();
+    Instant floor = asOf.minus(Duration.ofDays(30));
+    for (var match : tracked) {
+      if (!"P3".equals(match.priority()) || !PriorityHuntNovelDetector.KIND.equals(match.detectionKind())
+          || match.evidence().stream().anyMatch(e -> "activity.explained".equals(e.kind()))) continue;
+      var end = match.evidence().stream().filter(e -> PriorityHuntNovelDetector.BASELINE.equals(e.kind())
+              && "CONTEXT".equals(e.relation()) && Objects.equals(match.observer(),e.source())
+              && e.originId().startsWith("zeek.history:"))
+          .min(Comparator.comparing(PriorityHunt.Evidence::at))
+          .map(e -> PriorityHuntCorrelator.instant(e.originId().substring("zeek.history:".length()))).orElse(null);
+      if (end == null || end.isAfter(match.firstSeenAt()) || end.isAfter(asOf) || !floor.isBefore(end)) continue;
+      var start = end.minus(BASELINE);
+      scopes.add(new Tracked(match,start.isBefore(floor) ? floor : start,end));
+    }
+    if (scopes.isEmpty()) return List.of();
+    var earliest = scopes.stream().map(Tracked::start).min(Instant::compareTo).orElseThrow();
+    var latest = scopes.stream().map(Tracked::end).max(Instant::compareTo).orElseThrow();
+    return new Window(earliest,latest,asOf).priorVisits(scopes);
+  }
+
+  public PriorityHuntTelemetry.LateWindow late(Instant receivedAfter, Instant asOf, Instant liveFrom) {
+    if (receivedAfter == null || asOf == null || liveFrom == null || liveFrom.isAfter(asOf))
+      throw new IllegalArgumentException("잘못된 지연 수집 조회 구간입니다.");
+    Instant floor = asOf.minus(Duration.ofDays(30)).plus(BASELINE);
+    if (!receivedAfter.isBefore(asOf) || !floor.isBefore(liveFrom)) return null;
+    return new Window(floor,liveFrom,asOf).late(receivedAfter);
+  }
 
   public Snapshot read(Instant from, Instant until, Instant asOf) {
     if (from == null || until == null || asOf == null || !from.isBefore(until)
@@ -52,6 +88,7 @@ public class PriorityHuntNovelTelemetry {
     final String stored = physical ? "raw.hunt2_stored_at" : HuntReadModel.STORED_AT;
     final String request = "hunt-" + UUID.randomUUID();
     boolean limited, historyMissing;
+    final Set<Pair> incomplete = new HashSet<>();
 
     Window(Instant from, Instant until, Instant asOf) {
       this.from = from;
@@ -60,42 +97,64 @@ public class PriorityHuntNovelTelemetry {
     }
 
     Snapshot read() {
-      var coverage = new Query();
-      var last = coverage.rows("SELECT toUnixTimestamp64Milli(maxOrNull(raw.observed_at)) AS last_ms "
-          + coverage.scan("raw.event_type='zeek.conn'",from,until), "coverage").getFirst().get("last_ms");
-      Instant lastRouter = last instanceof Number at ? Instant.ofEpochMilli(at.longValue()) : null;
-      if (lastRouter == null) return new Snapshot(List.of(),false,null,false);
-      var candidates = anchors();
+      var q = new Query();
+      String sensorNotice = PriorityHuntRouterNotices.sensorNoticeSql(NOTICE_NAME);
+      var coverage = q.rows("""
+          SELECT max(last_flow) AS last_ms,sum(flows) AS scanned,sum(health) AS sensor_notices,
+            sum(warnings) AS security_notices,sum(local) AS local_count,
+            groupArrayIf(1025)(tuple(sensor,last_flow),last_flow IS NOT NULL) AS sensors
+          FROM (SELECT raw.source_id AS sensor,
+            toUnixTimestamp64Milli(maxOrNullIf(raw.observed_at,raw.event_type='zeek.conn')) AS last_flow,
+            countIf(raw.event_type='zeek.conn') AS flows,
+            countIf(raw.event_type='zeek.conn' AND %s) AS local,
+            uniqExactIf(%s,raw.event_type!='zeek.conn' AND %s) AS health,
+            countIf(raw.event_type!='zeek.conn' AND NOT %s) AS warnings
+            %s GROUP BY raw.source_id)
+          """.formatted(PriorityHuntCorrelator.localTrafficSql(ip("dst_ip")),id,sensorNotice,sensorNotice,
+              q.scan("raw.event_type IN ('zeek.conn','zeek.notice','zeek.weird')",from,until)),"coverage").getFirst();
+      Instant lastRouter = coverage.get("last_ms") instanceof Number at ? millis(at) : null;
+      var sources = new LinkedHashMap<String,Instant>();
+      for (Object item : (List<?>)coverage.get("sensors")) {
+        if (sources.size() == 1024) { limited = true; break; }
+        var ref = (List<?>)item;
+        sources.put((String)ref.getFirst(),millis(ref.get(1)));
+      }
+      long scanned = count(coverage,"scanned"), health = count(coverage,"sensor_notices"), local = count(coverage,"local_count");
+      if (lastRouter == null)
+        return new Snapshot(List.of(),limited,null,false,scanned,health,local,Map.copyOf(sources));
+      var warned = count(coverage,"security_notices") == 0 ? Map.<Pair,Map<Parent,Warning>>of() : anchors();
+      var candidates = discover(warned);
+      if (!candidates.isEmpty()) {
+        var previous = history(candidates.keySet());
+        candidates.entrySet().removeIf(entry -> {
+          var pair = entry.getKey();
+          var source = previous.get(new Source(pair.sensor,pair.src));
+          if (source == null || source.days < MIN_DAYS) { historyMissing = true; return true; }
+          return source.destinations.contains(pair.dst);
+        });
+      }
       var groups = new LinkedHashMap<Pair,List<Map<String,Object>>>();
-      // Keep both URL parameters and returned rows bounded without rescanning the window for each service.
-      for (int start = 0; start < candidates.size();) {
+      var novel = new ArrayList<>(candidates.values());
+      for (int start = 0; start < novel.size();) {
         int end = start, parents = 0;
-        while (end < candidates.size() && end - start < 8
-            && parents + candidates.get(end).warnings.size() <= WARNED_PARENTS)
-          parents += candidates.get(end++).warnings.size();
-        loadFlows(candidates.subList(start,end), groups);
+        while (end < novel.size() && end - start < 8 && parents + novel.get(end).warnings.size() <= WARNED_PARENTS)
+          parents += novel.get(end++).warnings.size();
+        loadFlows(novel.subList(start,end), groups);
         start = end;
       }
       var result = new ArrayList<Map<String,Object>>();
-      if (!groups.isEmpty()) {
-        var previous = history(groups.keySet());
-        groups.forEach((pair,flows) -> {
-          var source = previous.get(new Source(pair.sensor,pair.src));
-          if (source == null || source.days < MIN_DAYS) historyMissing = true;
-          else if (!source.destinations.contains(pair.dst)) result.addAll(flows);
-        });
-      }
-      return new Snapshot(List.copyOf(result),limited,lastRouter,historyMissing);
+      groups.values().forEach(result::addAll);
+      return new Snapshot(List.copyOf(result),limited,lastRouter,historyMissing,scanned,health,local,Map.copyOf(sources));
     }
 
-    private List<Candidate> anchors() {
+    private Map<Pair,Map<Parent,Warning>> anchors() {
       var q = new Query();
       String parent = "tuple(p.proof,p.seen,p.src,p.dst,p.dport,p.proto,p.state,p.sport,p.uid)";
       String sql = """
           WITH warnings AS (
             SELECT raw.source_id AS sensor, %s AS uid, %s AS proof, raw.observed_at AS seen, raw.event_type AS kind,
               if(match(%s,'^[A-Za-z][A-Za-z0-9_.:-]{0,95}$'),%s,'') AS label
-            %s AND match(uid,'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$') AND lower(uid) NOT IN ('null','none','unknown')
+            %s AND NOT %s AND match(uid,'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$') AND lower(uid) NOT IN ('null','none','unknown')
           ), parents AS (
             SELECT raw.source_id AS sensor, %s AS uid, %s AS proof, raw.observed_at AS seen,
               %s AS src, %s AS dst, %s AS dport, %s AS proto, %s AS state, %s AS sport
@@ -109,38 +168,75 @@ public class PriorityHuntNovelTelemetry {
           ), receipts AS (
             SELECT sensor,parent,argMin(tuple(notice_id,notice_at,notice_kind,notice_name),tuple(notice_at,notice_id,notice_kind)) AS receipt
             FROM links WHERE parent.2 >= %s AND parent.2 < %s AND parent.1 != notice_id
-              AND parent.3 IS NOT NULL AND parent.4 IS NOT NULL AND parent.5>0 AND parent.8>0
+              AND parent.3 IS NOT NULL AND %s AND parent.5>0 AND parent.8>0
               AND parent.6 IN ('tcp','udp') AND upper(parent.7) IN %s
             GROUP BY sensor,parent
           )
           SELECT sensor,parent.3 AS src_key,parent.4 AS dst_key,
-            groupArray(%d)(tuple(parent.1,toUnixTimestamp64Milli(parent.2),parent.5,parent.6,
-              receipt.1,toUnixTimestamp64Milli(receipt.2),receipt.3,parent.9,receipt.4)) AS refs
+            groupArray(%d)(tuple(parent.1,toUnixTimestamp64Milli(parent.2),parent.9,
+              receipt.1,toUnixTimestamp64Milli(receipt.2),receipt.3,receipt.4)) AS refs
           FROM receipts GROUP BY sensor,src_key,dst_key ORDER BY sensor,src_key,dst_key LIMIT %d
           """.formatted(NATIVE_UID,id,NOTICE_NAME,NOTICE_NAME,q.scan("raw.event_type IN ('zeek.notice','zeek.weird')",from,until),
-              NATIVE_UID,id,ip("src_ip"),ip("dst_ip"),port("dst_port"),"lower("+field("protocol")+")",
+              PriorityHuntRouterNotices.sensorNoticeSql(NOTICE_NAME),NATIVE_UID,id,ip("src_ip"),ip("dst_ip"),port("dst_port"),"lower("+field("protocol")+")",
               field("connection_state"),port("src_port"),
               q.scan("raw.event_type='zeek.conn'",from.minus(PARENT_WINDOW),until.plus(PARENT_WINDOW)),
-              parent,parent,q.time(from),q.time(until),ESTABLISHED,WARNED_PARENTS+1,PAIRS+1);
-      var candidates = new ArrayList<Candidate>();
+              parent,parent,q.time(from),q.time(until),PriorityHuntCorrelator.publicDestinationSql("parent.4"),
+              ESTABLISHED,WARNED_PARENTS+1,PAIRS+1);
+      var candidates = new LinkedHashMap<Pair,Map<Parent,Warning>>();
       var rows = q.rows(sql,"anchors");
       if (rows.size()>PAIRS) limited = true;
       for (var row : rows.subList(0,Math.min(PAIRS,rows.size()))) {
         var refs = (List<?>) row.get("refs");
-        if (refs.size() > WARNED_PARENTS) { limited = true; continue; }
         var pair = new Pair((String)row.get("sensor"),(String)row.get("src_key"),(String)row.get("dst_key"));
+        if (refs.size() > WARNED_PARENTS) { limited = true; incomplete.add(pair); continue; }
         var destination = PriorityHuntCorrelator.address(pair.dst);
         if (destination == null || !PriorityHuntCorrelator.external(destination)) continue;
         var warnings = new LinkedHashMap<Parent,Warning>();
         for (Object item : refs) {
           var ref = (List<?>)item;
-          var wire = new Parent((String)ref.get(0),millis(ref.get(1)),(String)ref.get(7));
-          var service = new Service(((Number)ref.get(2)).intValue(),(String)ref.get(3));
-          warnings.put(wire,new Warning((String)ref.get(4),millis(ref.get(5)),(String)ref.get(6),(String)ref.get(8),service));
+          var wire = new Parent((String)ref.get(0),millis(ref.get(1)),(String)ref.get(2));
+          warnings.put(wire,new Warning((String)ref.get(3),millis(ref.get(4)),(String)ref.get(5),(String)ref.get(6)));
         }
-        candidates.add(new Candidate(pair,warnings));
+        candidates.put(pair,warnings);
       }
       return candidates;
+    }
+
+    private Map<Pair,Candidate> discover(Map<Pair,Map<Parent,Warning>> warned) {
+      var q = new Query();
+      // Rank known warning parents first when a busy window exceeds the candidate budget.
+      String priority = warned.isEmpty() ? "" : "(sensor,src_key,dst_key) IN (" + warned.keySet().stream()
+          .map(p -> "(" + q.string(p.sensor) + "," + q.string(p.src) + "," + q.string(p.dst) + ")")
+          .collect(Collectors.joining(",")) + ") DESC,";
+      String sql = """
+          SELECT sensor,src_key,dst_key,groupArray(%d)(tuple(dport,proto)) AS services
+          FROM (SELECT raw.source_id AS sensor,%s AS src_key,%s AS dst_key,%s AS dport,lower(%s) AS proto,
+              max(raw.observed_at) AS latest
+            %s AND src_key IS NOT NULL AND %s AND dport>0 AND %s>0 AND proto IN ('tcp','udp')
+              AND upper(%s) IN %s
+              AND lower(JSON_VALUE(raw.event_json,'$.raw.data.local_orig')) NOT IN ('false','0')
+              AND lower(JSON_VALUE(raw.event_json,'$.raw.data.local_resp')) NOT IN ('true','1')
+            GROUP BY sensor,src_key,dst_key,dport,proto HAVING uniqUpTo(%d)(raw.observed_at)>=%d)
+          GROUP BY sensor,src_key,dst_key ORDER BY %s max(latest) DESC,sensor,src_key,dst_key LIMIT %d
+          """.formatted(SERVICES_PER_PAIR+1,ip("src_ip"),ip("dst_ip"),port("dst_port"),field("protocol"),
+              q.scan("raw.event_type='zeek.conn'",from,until),PriorityHuntCorrelator.publicDestinationSql("dst_key"),
+              port("src_port"),field("connection_state"),ESTABLISHED,MIN_FLOWS-1,MIN_FLOWS,priority,PAIRS+1);
+      var found = new LinkedHashMap<Pair,Candidate>();
+      var rows = q.rows(sql,"services");
+      if (rows.size() > PAIRS) limited = true;
+      for (var row : rows.subList(0,Math.min(PAIRS,rows.size()))) {
+        var pair = new Pair((String)row.get("sensor"),(String)row.get("src_key"),(String)row.get("dst_key"));
+        if (incomplete.contains(pair)) continue;
+        var services = (List<?>)row.get("services");
+        if (services.size() > SERVICES_PER_PAIR) { limited = true; continue; }
+        var candidate = new Candidate(pair,new LinkedHashSet<>(),warned.getOrDefault(pair,Map.of()));
+        for (Object item : services) {
+          var ref = (List<?>)item;
+          candidate.services.add(new Service(((Number)ref.get(0)).intValue(),(String)ref.get(1)));
+        }
+        found.put(pair,candidate);
+      }
+      return found;
     }
 
     private void loadFlows(List<Candidate> candidates, Map<Pair,List<Map<String,Object>>> groups) {
@@ -151,28 +247,29 @@ public class PriorityHuntNovelTelemetry {
       for (var candidate : candidates) {
         var pair = candidate.pair;
         String address = q.string(pair.sensor) + "," + q.string(pair.src) + "," + q.string(pair.dst);
+        for (var service : candidate.services)
+          services.add("(" + address + "," + service.port + "," + q.string(service.protocol) + ")");
         for (var entry : candidate.warnings.entrySet()) {
           var parent = entry.getKey();
-          var service = entry.getValue().service;
           alerts.put(parent,entry.getValue());
           parents.add("(" + q.string(parent.id) + "," + q.time(parent.at) + "," + q.string(parent.uid) + ")");
-          services.add("(" + address + "," + service.port + "," + q.string(service.protocol) + ")");
         }
       }
+      String warned = parents.isEmpty() ? "0" : "(id,raw.observed_at,native_uid) IN (" + String.join(",",parents) + ")";
       String sql = """
           SELECT * FROM (
             SELECT * FROM (
               SELECT * FROM (
                 SELECT formatDateTime(raw.observed_at,%s) AS at,%s AS id,raw.source_id AS source_id,
                   raw.source_type AS source_type,raw.event_type AS event_type,raw.asset_uid AS observed_asset_uid,
-                  %s,%s AS src_key,%s AS dst_key,%s AS native_uid,(id,raw.observed_at,native_uid) IN (%s) AS warned
+                  %s,%s AS src_key,%s AS dst_key,%s AS native_uid,%s AS warned
                 %s AND (raw.source_id,src_key,dst_key,dst_port,protocol) IN (%s) AND upper(connection_state) IN %s
                 ORDER BY warned DESC,raw.observed_at DESC,%s DESC,id,native_uid LIMIT 1 BY id
               ) ORDER BY warned DESC,at,id LIMIT 1 BY source_id,src_key,dst_key,if(native_uid='',id,native_uid)
             ) ORDER BY warned DESC,id LIMIT 1 BY source_id,src_key,dst_key,src_port,dst_port,protocol,at
           ) ORDER BY source_id,src_key,dst_key,at,id LIMIT %d BY source_id,src_key,dst_key
           """.formatted(UTC_FORMAT,id,PriorityHuntObservationFields.projection(physical,Set.of(),false),
-              ip("src_ip"),ip("dst_ip"),NATIVE_UID,String.join(",",parents),q.scan("raw.event_type='zeek.conn'",from,until),
+              ip("src_ip"),ip("dst_ip"),NATIVE_UID,warned,q.scan("raw.event_type='zeek.conn'",from,until),
               String.join(",",services),ESTABLISHED,stored,FLOWS_PER_PAIR+1);
       var byPair = new LinkedHashMap<Pair,List<Map<String,Object>>>();
       for (var row : q.rows(sql,"flows")) {
@@ -180,6 +277,7 @@ public class PriorityHuntNovelTelemetry {
         row.remove("warned");
         String uid = (String)row.remove("native_uid");
         row.put("connection_uid",uid);
+        row.put("baseline_until",from.toString());
         var warning = alerts.get(new Parent((String)row.get("id"),Instant.parse((String)row.get("at")),uid));
         if (warning != null) {
           row.put("notice_id",warning.id);
@@ -198,7 +296,7 @@ public class PriorityHuntNovelTelemetry {
             && PriorityHuntCorrelator.port(r.get("src_port"))>0).collect(Collectors.groupingBy(
                 r -> new Service(((Number)r.get("dst_port")).intValue(),(String)r.get("protocol"))));
         for (var flows : outbound.values())
-          if (flows.size()>=MIN_FLOWS && flows.stream().anyMatch(r -> r.containsKey("notice_id")))
+          if (flows.size()>=MIN_FLOWS)
             groups.computeIfAbsent(pair,unused -> new ArrayList<>()).addAll(flows);
       });
     }
@@ -235,8 +333,61 @@ public class PriorityHuntNovelTelemetry {
       return result;
     }
 
+    private PriorityHuntTelemetry.LateWindow late(Instant after) {
+      var q = new Query();
+      String events = "(raw.event_type='zeek.conn' OR (raw.event_type IN ('zeek.notice','zeek.weird')"
+          + " AND NOT " + PriorityHuntRouterNotices.sensorNoticeSql(NOTICE_NAME)
+          + " AND match(" + NATIVE_UID + ",'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$')"
+          + " AND lower(" + NATIVE_UID + ") NOT IN ('null','none','unknown')))";
+      var row = q.rows("SELECT toUnixTimestamp64Milli(minOrNull(raw.observed_at)) AS first_ms,"
+          + "toUnixTimestamp64Milli(maxOrNull(raw.observed_at)) AS last_ms "
+          + q.scan(events,from,until) + " AND " + stored + ">" + q.time(after)
+          + " AND " + q.recentParts(after),"late").getFirst();
+      return row.get("first_ms") == null ? null : new PriorityHuntTelemetry.LateWindow(millis(row.get("first_ms")),millis(row.get("last_ms")));
+    }
+
+    private List<PriorityHunt.Match> priorVisits(List<Tracked> scopes) {
+      var q = new Query();
+      var items = new ArrayList<String>();
+      for (var s : scopes) {
+        var m = s.match;
+        items.add("tuple(" + items.size() + "," + q.string(m.observer()) + "," + q.string(m.sourceIp())
+            + "," + q.string(m.destinationIp()) + "," + q.time(s.start) + "," + q.time(s.end) + ")");
+      }
+      Instant firstCheck = scopes.stream().map(Tracked::end).min(Instant::compareTo).orElseThrow();
+      String sql = """
+          WITH scopes AS (SELECT item.1 AS idx,item.2 AS sensor,toString(toIPv6OrNull(item.3)) AS src_key,
+              toString(toIPv6OrNull(item.4)) AS dst_key,item.5 AS start_at,item.6 AS end_at
+            FROM (SELECT arrayJoin([%s]) AS item)),
+          wires AS (SELECT raw.source_id AS sensor,%s AS src_key,%s AS dst_key,raw.observed_at AS seen,%s AS proof
+            %s AND %s AND (sensor,src_key,dst_key) IN (SELECT sensor,src_key,dst_key FROM scopes) AND upper(%s) IN %s)
+          SELECT s.idx AS idx,argMin(w.proof,tuple(w.seen,w.proof)) AS proof,toUnixTimestamp64Milli(min(w.seen)) AS at_ms
+          FROM wires AS w ALL INNER JOIN scopes AS s ON w.sensor=s.sensor AND w.src_key=s.src_key AND w.dst_key=s.dst_key
+          WHERE w.seen>=s.start_at AND w.seen<s.end_at GROUP BY s.idx
+          """.formatted(String.join(",",items),ip("src_ip"),ip("dst_ip"),id,q.scan("raw.event_type='zeek.conn'",from,until),
+              q.recentParts(firstCheck),field("connection_state"),ESTABLISHED);
+      var result = new ArrayList<PriorityHunt.Match>();
+      for (var row : q.rows(sql,"counterevidence")) {
+        var match = scopes.get(((Number)row.get("idx")).intValue()).match;
+        String proof = (String)row.get("proof");
+        var at = millis(row.get("at_ms"));
+        var evidence = new ArrayList<>(match.evidence());
+        evidence.add(new PriorityHunt.Evidence(proof,match.observer(),"activity.explained",at,
+            "뒤늦게 수집된 Zeek 기록에서 같은 Router와 출발지의 이전 목적지 방문을 확인했습니다.",
+            "COUNTEREVIDENCE",PriorityHuntCorrelator.eventOrigin(match.observer(),proof,at)));
+        result.add(match.withEvidence(evidence,match.gaps()));
+      }
+      return List.copyOf(result);
+    }
+
     private String ip(String name) { return "toString(toIPv6OrNull(" + field(name) + "))"; }
-    private String port(String name) { return "accurateCastOrNull(" + field(name) + ",'UInt16')"; }
+    private String port(String name) {
+      String canonical = "accurateCastOrNull(" + field(name) + ",'UInt16')";
+      if (physical) return canonical;
+      String key = name.equals("src_port") ? "id.orig_p" : "id.resp_p";
+      return "coalesce(accurateCastOrNull(JSONExtractRaw(raw.event_json,'raw','data','" + key + "'),'UInt16'),"
+          + canonical + ")";
+    }
 
     private String field(String name) {
       if (physical) return "raw.hunt2_" + name;
@@ -244,6 +395,7 @@ public class PriorityHuntNovelTelemetry {
         case "src_ip" -> "id.orig_h";
         case "dst_ip" -> "id.resp_h";
         case "connection_state" -> "conn_state";
+        case "protocol" -> "proto";
         default -> null;
       };
       String fallback = HuntFields.require(name).expression();
@@ -257,6 +409,11 @@ public class PriorityHuntNovelTelemetry {
       final Map<String,String> bound = new HashMap<>();
       String string(String value) { return bound.computeIfAbsent(value,v -> sql.parameter(v,"String")); }
       String time(Instant at) { return "fromUnixTimestamp64Milli(" + sql.parameter(Long.toString(at.toEpochMilli()),"Int64") + ")"; }
+      String recentParts(Instant since) {
+        // A part can have been merged since the last read. The observation and stored timestamps decide eligibility.
+        return "raw._part IN (SELECT name FROM system.parts WHERE database=" + string(storage.database())
+            + " AND table='manager_events' AND modification_time>=" + time(since.minus(Duration.ofMinutes(2))) + ")";
+      }
       String scan(String events, Instant start, Instant end) {
         String cutoff = time(asOf);
         // Parts written before ADD COLUMN still compute physical defaults using observed_at and event_json.
@@ -272,4 +429,5 @@ public class PriorityHuntNovelTelemetry {
   }
 
   private static Instant millis(Object value) { return Instant.ofEpochMilli(((Number)value).longValue()); }
+  private static long count(Map<String,Object> row, String field) { return ((Number)row.get(field)).longValue(); }
 }
