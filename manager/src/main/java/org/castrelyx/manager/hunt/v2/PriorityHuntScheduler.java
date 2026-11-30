@@ -239,7 +239,8 @@ public class PriorityHuntScheduler {
   }
 
   private record BehaviorData(List<Match> matches, boolean limited, boolean historyMissing, Instant observed,
-                              long scanned, Map<String,Instant> sources, long sensorNotices, long excludedLocal) {}
+                              long scanned, Map<String,Instant> sources, long sensorNotices, long excludedLocal,
+                              Set<String> missingHistorySources) {}
 
   private BehaviorData readBehavior(boolean network, Inventory inventory, Intel intel, Instant from, Instant until, Instant now) {
     return readBehavior(network,inventory,intel,from,until,now,null);
@@ -252,11 +253,12 @@ public class PriorityHuntScheduler {
       var sources = new TreeMap<String,Instant>();
       live.sources().forEach((id,seen) -> sources.put("SECURITY_ROUTER:" + id,seen));
       return new BehaviorData(PriorityHuntNovelDetector.correlate(live.flows(),intel.indicators(),now),
-          live.limited(),live.historyMissing(),live.lastRouterAt(),live.scanned(),sources,live.sensorNotices(),live.excludedLocal());
+          live.limited(),live.historyMissing(),live.lastRouterAt(),live.scanned(),sources,live.sensorNotices(),
+          live.excludedLocal(),live.missingHistorySources());
     }
     var live = source == null ? firewall.inspect(from,until,now,inventory.assets(),inventory.bindings())
         : firewall.inspect(from,until,now,inventory.assets(),inventory.bindings(),source);
-    return new BehaviorData(live.matches(),live.limited(),false,live.lastObservationAt(),live.scanned(),live.sources(),0,0);
+    return new BehaviorData(live.matches(),live.limited(),false,live.lastObservationAt(),live.scanned(),live.sources(),0,0,Set.of());
   }
 
   private Result behavior(Window prior, Inventory inventory, Intel intel, Instant now, List<Match> checked) {
@@ -279,8 +281,7 @@ public class PriorityHuntScheduler {
       if (network && intel.partial()) notes.add("일부 위협 지표와의 중복 여부를 확인할 수 없습니다.");
       if (live.observed() == null) notes.add(network ? "최근 Router 연결 자료가 없습니다." : "현재 구간에 방화벽 수집 자료가 없습니다.");
       boolean stale = live.observed() != null && live.observed().isBefore(now.minus(FRESHNESS));
-      var sources = sourceCoverage(inventory.sources(),live.sources(),Map.of(),Map.of(),now,
-          network ? Set.of("SECURITY_ROUTER") : Set.of(),live.limited());
+      var sources = behaviorSources(live,inventory,now,network);
       boolean absent = sources.stream().anyMatch(source -> "WAITING".equals(source.status()));
       if (absent) notes.add("일부 등록 수집원의 최근 자료가 없습니다.");
       stale |= sources.stream().anyMatch(source -> "DELAYED".equals(source.status()));
@@ -387,12 +388,24 @@ public class PriorityHuntScheduler {
 
   private static Coverage behaviorMeasurement(String kind,BehaviorData data,Inventory inventory,
                                                Instant from,Instant until,boolean network) {
-    var sources = sourceCoverage(inventory.sources(),data.sources(),Map.of(),Map.of(),until,
-        network ? Set.of("SECURITY_ROUTER") : Set.of(),data.limited());
+    var sources = behaviorSources(data,inventory,until,network);
     boolean partial = data.limited() || data.historyMissing() || data.observed() == null
         || sources.stream().anyMatch(s -> !"READY".equals(s.status()));
     return new Coverage(kind,partial ? "PARTIAL" : "READY","과거 기록 재분석",data.observed(),from,until,
         data.scanned(),data.limited() || data.observed() == null ? null : candidates(data.matches()),sources);
+  }
+
+  private static List<SourceCoverage> behaviorSources(BehaviorData data, Inventory inventory, Instant until, boolean network) {
+    var sources = sourceCoverage(inventory.sources(),data.sources(),Map.of(),Map.of(),until,
+        network ? Set.of("SECURITY_ROUTER") : Set.of(),data.limited());
+    if (!network || !data.historyMissing()) return sources;
+    return sources.stream().map(source -> {
+      String id = source.source().substring("SECURITY_ROUTER:".length());
+      if (!"READY".equals(source.status()) || !data.missingHistorySources().isEmpty() && !data.missingHistorySources().contains(id))
+        return source;
+      return new SourceCoverage(source.source(),source.assetUid(),"PARTIAL",source.lastObservationAt(),
+          "이 센서의 일부 출발지에서 이전 7일 중 3개 날짜의 방문 기록을 확인하지 못했습니다.");
+    }).toList();
   }
 
   private static List<SourceCoverage> sourceCoverage(Sources known, Map<String,Instant> observed,

@@ -113,6 +113,20 @@ class PriorityHuntSchedulerTest {
     verify(intel).load(NOW);
   }
 
+  @Test void aFreshRouterWithTooLittleVisitHistoryRemainsPartialInPublishedAndRetainedCoverage() {
+    when(novel.read(any(),any(),any())).thenAnswer(call -> {
+      Instant seen = call.getArgument(1);
+      return new PriorityHuntNovelTelemetry.Snapshot(List.of(),false,seen,true,45L,0,0,
+          Map.of("new-router",seen,"ready-router",seen),java.util.Set.of("new-router"));
+    });
+    scheduler.runOnce(NOW);
+    var lane = store.latestScan().coverage().stream().filter(c -> PriorityHuntNovelDetector.KIND.equals(c.detector())).findFirst().orElseThrow();
+    assertThat(lane.sources()).anyMatch(s -> s.source().equals("SECURITY_ROUTER:new-router") && s.status().equals("PARTIAL"))
+        .anyMatch(s -> s.source().equals("SECURITY_ROUTER:ready-router") && s.status().equals("READY"));
+    assertThat(db.queryForList("select distinct coverage_state from hunt_priority_source_intervals where scope_id=? and source_key=?",
+        String.class,PriorityHuntScheduler.NOVEL_SCOPE,HuntWorkspace.hash("SECURITY_ROUTER:new-router"))).containsExactly("PARTIAL");
+  }
+
   @Test void retriesOnlyTheDeferredSourceAfterTheLiveReadsAndIncludesItsCorrelationContext() {
     var start = NOW.minus(Duration.ofHours(4));
     var end = start.plus(Duration.ofMinutes(4));
