@@ -25,6 +25,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -48,12 +49,15 @@ class IncidentNotificationDispatcherTest {
   private JdbcTemplate db;
   private String url;
   private volatile boolean holdResponse;
+  private volatile boolean loseResponse;
 
   private record Received(String key, String auth, String body, String path) {}
 
   @BeforeEach void setup() throws Exception {
-    database = new EmbeddedDatabaseBuilder().generateUniqueName(true).setType(EmbeddedDatabaseType.H2)
-        .addScript("classpath:db/migration/V21__Shared_security_incidents.sql").build();
+    database = new EmbeddedDatabaseBuilder().setName("notification_" + UUID.randomUUID() + ";MODE=MySQL")
+        .setType(EmbeddedDatabaseType.H2)
+        .addScript("classpath:db/migration/V21__Shared_security_incidents.sql")
+        .addScript("classpath:db/migration/V23__Incident_assessments.sql").build();
     db = new JdbcTemplate(database);
     enqueue(id);
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -68,6 +72,7 @@ class IncidentNotificationDispatcherTest {
           try { release.await(5, TimeUnit.SECONDS); }
           catch (InterruptedException e) { Thread.currentThread().interrupt(); }
         }
+        if (loseResponse) return;
         if (response.get() == 307) exchange.getResponseHeaders().add("Location", "/redirected");
         exchange.sendResponseHeaders(response.get(), -1);
       }
@@ -79,9 +84,9 @@ class IncidentNotificationDispatcherTest {
   private void enqueue(String incidentId) {
     Timestamp at = Timestamp.from(NOW);
     db.update("""
-        insert into security_incidents(id,title,asset_uid,destination_ip,flow_count,first_seen_at,last_seen_at,opened_at,match_json)
-        values (?,'Private case title','asset-123','203.0.113.4',4,?,?,?,'{"raw":"private evidence"}')
-        """, incidentId, at, at, at);
+        insert into security_incidents(id,case_id,title,asset_uid,destination_ip,flow_count,first_seen_at,last_seen_at,opened_at,match_json)
+        values (?,?,'Private case title','asset-123','203.0.113.4',4,?,?,?,'{"raw":"private evidence"}')
+        """, incidentId, incidentId, at, at, at);
     db.update("insert into security_incident_notifications(incident_id,status,attempts,next_attempt_at) values (?,'PENDING',0,?)",
         incidentId, Timestamp.from(NOW));
   }
@@ -180,6 +185,22 @@ class IncidentNotificationDispatcherTest {
     assertThat(status()).isEqualTo("SENT");
   }
 
+  @Test void unknownReceiptAfterWritingRequestStopsAutomaticRetries() {
+    loseResponse = true;
+    worker(url, NOW).dispatch();
+    worker(url, NOW.plusSeconds(3600)).dispatch();
+    assertThat(status()).isEqualTo("UNCERTAIN");
+    assertThat(deliveries).hasSize(1);
+  }
+
+  @Test void obsoleteVersionIsHeldAtDeliveryEvenWhenIncidentIsConfirmed() {
+    db.update("update security_incidents set assessment_version=2 where id=?", id);
+    worker(url, NOW).dispatch();
+    assertThat(status()).isEqualTo("HELD");
+    assertThat(deliveries).isEmpty();
+    assertThat(db.queryForObject("select attempts from security_incident_notifications where incident_id=?", Integer.class, id)).isZero();
+  }
+
   @Test void reclaimsExpiredLeaseButSkipsMergedIncidents() {
     db.update("update security_incident_notifications set status='SENDING', lease_token='abandoned', lease_until=?",
         Timestamp.from(NOW.minusSeconds(1)));
@@ -198,6 +219,39 @@ class IncidentNotificationDispatcherTest {
     worker.dispatch();
     assertThat(status()).isEqualTo("PENDING");
     assertThat(deliveries).isEmpty();
+  }
+
+  @Test void freshManagerWithNoDestinationSettingDeliversToSharedInbox() {
+    try (var context = new AnnotationConfigApplicationContext()) {
+      var sources = context.getEnvironment().getPropertySources();
+      sources.remove("systemEnvironment");
+      sources.remove("systemProperties");
+      new ConfigDataApplicationContextInitializer().initialize(context);
+      context.registerBean(JdbcTemplate.class, () -> db);
+      context.registerBean(ObjectMapper.class, () -> json);
+      context.registerBean(Clock.class, () -> Clock.fixed(NOW, ZoneOffset.UTC));
+      context.registerBean(ManagerProperties.class, () -> new ManagerProperties("", null, null));
+      context.registerBean(IncidentNotificationDispatcher.class);
+      context.refresh();
+      context.getBean(IncidentNotificationDispatcher.class).dispatch();
+    }
+    assertThat(status()).isEqualTo("INBOX");
+    assertThat(deliveries).isEmpty();
+  }
+
+  @Test void accountOpeningIncludesEvidenceCountWithoutPublishingPrivateAccountOrNetworkFields() throws Exception {
+    db.update("""
+        update security_incidents set detection_kind='ACCOUNT_SEQUENCE',subject_type='account',
+          subject_value='sensitive-account',evidence_count=8,flow_count=null,destination_ip=null where id=?
+        """, id);
+    worker(url, NOW).dispatch();
+    var delivery = deliveries.getFirst();
+    var body = json.readTree(delivery.body());
+    assertThat(body.path("subjectType").asText()).isEqualTo("account");
+    assertThat(body.path("evidenceCount").asInt()).isEqualTo(8);
+    assertThat(body.has("destinationIp")).isFalse();
+    assertThat(body.has("flowCount")).isFalse();
+    assertThat(delivery.body()).doesNotContain("sensitive-account", "private evidence");
   }
 
   @Test void concurrentNativeWorkersDeliverQueuedOpeningsOnceAndWebhookModeKeepsTheReceipt() throws Exception {
@@ -277,7 +331,7 @@ class IncidentNotificationDispatcherTest {
     assertThat(deliveries).isEmpty();
   }
 
-  @Test void lateWebhookAcknowledgementCannotOverwriteTheNewOwnersNativeReceipt() throws Exception {
+  @Test void expiredInFlightWebhookWithUnknownReceiptStopsWithoutIssuingANativeReceipt() throws Exception {
     holdResponse = true;
     Instant recoveredAt = NOW.plusSeconds(61);
     try (var pool = Executors.newSingleThreadExecutor()) {
@@ -285,13 +339,35 @@ class IncidentNotificationDispatcherTest {
       try {
         assertThat(received.await(4,TimeUnit.SECONDS)).isTrue();
         worker(INBOX,recoveredAt).dispatch();
-        assertThat(status()).isEqualTo("INBOX");
+        assertThat(status()).isEqualTo("UNCERTAIN");
       } finally { release.countDown(); }
       original.get(5,TimeUnit.SECONDS);
     }
     var receipt = db.queryForMap("select status,sent_at,attempts,payload_json from security_incident_notifications where incident_id=?",id);
-    assertThat(receipt).containsEntry("status","INBOX").containsEntry("sent_at",Timestamp.from(recoveredAt))
-        .containsEntry("attempts",2).containsEntry("payload_json",deliveries.getFirst().body());
+    assertThat(receipt).containsEntry("status","UNCERTAIN").containsEntry("sent_at",null)
+        .containsEntry("attempts",1).containsEntry("payload_json",deliveries.getFirst().body());
+    worker(url, recoveredAt.plusSeconds(3600)).dispatch();
+    assertThat(deliveries).hasSize(1);
+  }
+
+  @Test void correctionWhileWebhookWaitsForAcknowledgementFencesLateCompletionAndRetries() throws Exception {
+    holdResponse = true;
+    try (var pool = Executors.newSingleThreadExecutor()) {
+      var active = pool.submit(() -> worker(url, NOW).dispatch());
+      try {
+        assertThat(received.await(4, TimeUnit.SECONDS)).isTrue();
+        var correction = new PriorityHunt.Match("key", "귀속 재검토", null, null, "", "203.0.113.4",
+            "sensor", "P2", "MEDIUM", NOW, NOW, 4, List.of("자산 귀속 충돌"), List.of(), List.of())
+            .describe("IP_PERIODIC", "ip", "203.0.113.4", "AMBIGUOUS", List.of("asset-123","asset-b"));
+        new SecurityIncidentPublication(db).openOrRefresh(id, correction,
+            json.copy().findAndRegisterModules().writeValueAsString(correction), NOW.plusSeconds(1));
+        assertThat(status()).isEqualTo("UNCERTAIN");
+      } finally { release.countDown(); }
+      active.get(5, TimeUnit.SECONDS);
+    }
+    worker(url, NOW.plusSeconds(3600)).dispatch();
+    assertThat(status()).isEqualTo("UNCERTAIN");
+    assertThat(deliveries).hasSize(1);
   }
 
   @ParameterizedTest

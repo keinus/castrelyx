@@ -180,6 +180,23 @@ class SecurityIncidentControllerTest {
     mvc.perform(get(BASE + "/missing").cookie(viewer)).andExpect(status().isNotFound());
   }
 
+  @Test void legacyRawEvidenceInIncidentDetailsFollowsTheReadersRole() throws Exception {
+    String id = incident("OPEN", 1, null);
+    var snapshot = (ObjectNode) json.readTree(db.queryForObject(
+        "select match_json from security_incidents where id=?", String.class, id));
+    var evidence = (ObjectNode) snapshot.path("evidence").get(0);
+    evidence.put("kind", "command_line").put("summary", "legacy command token=fixture-value");
+    db.update("update security_incidents set match_json=? where id=?", snapshot.toString(), id);
+    mvc.perform(get(BASE + "/" + id).cookie(login(Role.VIEWER))).andExpect(status().isOk())
+        .andExpect(content().string(not(containsString("legacy command"))))
+        .andExpect(jsonPath("$.match.evidence[0].id").value("wire"));
+    act(id + "/acknowledge", login(Role.OPERATOR)).andExpect(status().isOk())
+        .andExpect(content().string(containsString("legacy command")))
+        .andExpect(content().string(not(containsString("fixture-value"))));
+    mvc.perform(get(BASE + "/" + id).cookie(login(Role.ADMIN))).andExpect(status().isOk())
+        .andExpect(content().string(containsString("token=fixture-value")));
+  }
+
   private ResultActions act(String path, Cookie actor) throws Exception {
     var session = mvc.perform(get("/api/security/hunt/v2/session").cookie(actor)).andReturn().getResponse();
     String token = json.readTree(session.getContentAsByteArray()).path("csrfToken").asText();

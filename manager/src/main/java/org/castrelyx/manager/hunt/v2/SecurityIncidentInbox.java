@@ -7,6 +7,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
+import org.castrelyx.manager.auth.AuthUser;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -19,10 +20,17 @@ public class SecurityIncidentInbox {
   public enum Status { OPEN, ACKNOWLEDGED, RESOLVED }
 
   public record Summary(String id, String caseId, String title, String priority, String status,
-      String assetUid, String assetName, String destinationIp, int flowCount, Instant firstSeenAt,
+      String assetUid, String assetName, String destinationIp, Integer flowCount, Instant firstSeenAt,
       Instant lastSeenAt, Instant openedAt, String acknowledgedBy, String resolvedBy,
-      String notificationStatus, Instant notifiedAt, int notificationAttempts) {}
-  public record Detail(@JsonUnwrapped Summary summary, PriorityHunt.Match match) {}
+      String notificationStatus, Instant notifiedAt, int notificationAttempts, String detectionKind,
+      String subjectType, String subject, int evidenceCount, String attribution, String initialPriority,
+      String initialAssetUid, int assessmentVersion, Instant assessedAt) {}
+  public record Assessment(int version, String priority, String attribution, String assetUid, Instant at, String reason) {}
+  public record Detail(@JsonUnwrapped Summary summary, PriorityHunt.Match match, List<Assessment> assessments) {
+    public Detail forUser(AuthUser user) {
+      return new Detail(summary, HuntRedaction.priorityMatch(match, user), assessments);
+    }
+  }
   public record InboxNotification(String incidentId, String title, Instant receivedAt) {}
   public record Page(List<Summary> items, long total, long openCount, boolean notificationConfigured,
       String notificationChannel, InboxNotification latestInboxNotification) {}
@@ -30,7 +38,10 @@ public class SecurityIncidentInbox {
   private static final String FIELDS = """
       i.id,i.case_id,i.title,i.status,i.asset_uid,i.asset_name,i.destination_ip,i.flow_count,
       i.first_seen_at,i.last_seen_at,i.opened_at,i.acknowledged_by,i.resolved_by,
-      n.status as notification_status,n.sent_at,n.attempts
+      i.detection_kind,i.subject_type,coalesce(i.subject_value,i.destination_ip) as subject_value,
+      coalesce(i.evidence_count,i.flow_count,0) as evidence_count,i.attribution,
+      i.current_priority,i.initial_priority,coalesce(i.initial_asset_uid,i.asset_uid) as initial_asset_uid,
+      i.assessment_version,coalesce(i.assessed_at,i.opened_at) as assessed_at,n.status as notification_status,n.sent_at,n.attempts
       """;
   private static final String DELIVERY = " join security_incident_notifications n on n.incident_id=i.id ";
   private static final String CANONICAL = """
@@ -54,7 +65,7 @@ public class SecurityIncidentInbox {
     record Counts(long total, long open) {}
     Counts counts = db.queryForObject("""
         select count(case when ? is null or status=? then 1 end) as total,
-               count(case when status='OPEN' then 1 end) as open_count
+               count(case when status='OPEN' and current_priority='P1' then 1 end) as open_count
         from security_incidents where merged_into is null
         """, (row, index) -> new Counts(row.getLong("total"), row.getLong("open_count")), filter, filter);
     String statusClause = filter == null
@@ -68,17 +79,26 @@ public class SecurityIncidentInbox {
     var latest = db.query("""
         select i.id,i.title,n.sent_at from security_incidents i
         join security_incident_notifications n on n.incident_id=i.id
-        where i.merged_into is null and i.status='OPEN' and n.status='INBOX' and n.sent_at is not null
+        where i.merged_into is null and i.status='OPEN' and i.current_priority='P1'
+          and n.status='INBOX' and n.sent_at is not null
         order by n.sent_at desc,i.id desc limit 1
         """, (row, index) -> new InboxNotification(row.getString("id"), row.getString("title"),
             row.getTimestamp("sent_at").toInstant())).stream().findFirst().orElse(null);
     return new Page(items, counts.total(), counts.open(), notifications.configured(), notifications.channel(), latest);
   }
 
+  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
   public Detail detail(String id) {
-    return db.query("select " + FIELDS + ",i.match_json " + CANONICAL + DELIVERY + " where link.id=?",
-        (row, index) -> new Detail(summary(row), match(row.getString("match_json"))), id)
+    record Snapshot(Summary summary, PriorityHunt.Match match) {}
+    var incident = db.query("select " + FIELDS + ",i.match_json " + CANONICAL + DELIVERY + " where link.id=?",
+        (row, index) -> new Snapshot(summary(row), match(row.getString("match_json"))), id)
         .stream().findFirst().orElseThrow(SecurityIncidentInbox::missing);
+    var history = db.query("""
+        select version,priority,attribution,asset_uid,assessed_at,reason from security_incident_assessments
+        where incident_id=? order by version
+        """, (r,n) -> new Assessment(r.getInt(1),r.getString(2),r.getString(3),r.getString(4),
+            r.getTimestamp(5).toInstant(),r.getString(6)), incident.summary().id());
+    return new Detail(incident.summary(), incident.match(), history);
   }
 
   @Transactional
@@ -103,12 +123,15 @@ public class SecurityIncidentInbox {
 
   private static Summary summary(ResultSet row) throws SQLException {
     var sent = row.getTimestamp("sent_at");
-    return new Summary(row.getString("id"), row.getString("case_id"), row.getString("title"), "P1",
+    return new Summary(row.getString("id"), row.getString("case_id"), row.getString("title"), row.getString("current_priority"),
         row.getString("status"), row.getString("asset_uid"), row.getString("asset_name"),
-        row.getString("destination_ip"), row.getInt("flow_count"), row.getTimestamp("first_seen_at").toInstant(),
+        row.getString("destination_ip"), row.getObject("flow_count", Integer.class), row.getTimestamp("first_seen_at").toInstant(),
         row.getTimestamp("last_seen_at").toInstant(), row.getTimestamp("opened_at").toInstant(),
         row.getString("acknowledged_by"), row.getString("resolved_by"), row.getString("notification_status"),
-        sent == null ? null : sent.toInstant(), row.getInt("attempts"));
+        sent == null ? null : sent.toInstant(), row.getInt("attempts"), row.getString("detection_kind"),
+        row.getString("subject_type"), row.getString("subject_value"), row.getInt("evidence_count"),
+        row.getString("attribution"), row.getString("initial_priority"), row.getString("initial_asset_uid"),
+        row.getInt("assessment_version"), row.getTimestamp("assessed_at").toInstant());
   }
 
   private PriorityHunt.Match match(String snapshot) {
