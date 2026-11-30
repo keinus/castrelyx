@@ -28,17 +28,24 @@ public class PriorityHuntFirewall {
 
   public PriorityHuntFirewall(HuntStorage storage) { this.storage = storage; }
 
-  /** Crossings in [from,until) plus their five-minute prehistory and thirty-minute follow-up. */
   public Snapshot inspect(Instant from, Instant until, Instant asOf, List<Asset> assets,
                           List<PriorityHunt.Binding> bindings) {
+    return inspect(from, until, asOf, assets, bindings, null);
+  }
+
+  /** Crossings in [from,until) plus their five-minute prehistory and thirty-minute follow-up.
+   * A SYSLOG recheck selects the original observer; corroboration still spans the authenticated inputs. */
+  public Snapshot inspect(Instant from, Instant until, Instant asOf, List<Asset> assets,
+                          List<PriorityHunt.Binding> bindings, String source) {
     if (from == null || until == null || asOf == null || !from.isBefore(until)
         || Duration.between(from, until).compareTo(Duration.ofDays(31)) > 0)
       throw new IllegalArgumentException("조회 기간은 31일 이내여야 합니다.");
+    var selected = FirewallHuntSql.SourceFilter.of(source);
     var sql = new FirewallHuntSql(storage, asOf);
-    var coverage = sql.coverage(from, until);
+    var coverage = sql.coverage(from, until, selected);
     if (coverage.lastDrop() == null)
       return new Snapshot(List.of(), coverage.limited(), null, 0, coverage.sources());
-    var scopes = sql.scopes(from, until);
+    var scopes = sql.scopes(from, until, selected);
     var matches = new ArrayList<PriorityHunt.Match>();
     boolean limited = coverage.limited() || scopes.size() > FirewallHuntSql.MAX_SCOPES;
     int scopeCount = Math.min(scopes.size(), FirewallHuntSql.MAX_SCOPES);

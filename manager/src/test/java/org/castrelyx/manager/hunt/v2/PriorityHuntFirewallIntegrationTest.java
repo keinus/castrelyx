@@ -113,6 +113,11 @@ class PriorityHuntFirewallIntegrationTest {
       assertThat(m.assetUid()).isEqualTo("asset");
       assertThat(m.evidence()).extracting(PriorityHunt.Evidence::kind).contains("auth.login.success","process.network","zeek.conn");
     });
+    var authRetry = reader.inspect(start,start.plusSeconds(100),start.plusSeconds(100),List.of(target),bindings,
+        "AGENT_AUTH:"+AGENT);
+    assertThat(authRetry.matches()).isEqualTo(result.matches());
+    assertThat(authRetry.sources()).containsKey("SYSLOG:asus").containsKey("SECURITY_ROUTER:"+EDGE)
+        .containsEntry("AGENT_AUTH:"+AGENT,start.plusSeconds(57));
     var expired = reader.inspect(start,start.plusSeconds(100),start.plusSeconds(100),List.of(target),
         List.of(new PriorityHunt.Binding(AGENT,"asset",start,start.plusSeconds(56))));
     assertThat(expired.matches().getFirst().priority()).isEqualTo("P3");
@@ -167,6 +172,53 @@ class PriorityHuntFirewallIntegrationTest {
     assertThat(snapshot.lastObservationAt()).isEqualTo(start.plusSeconds(5));
     assertThat(snapshot.matches()).isEmpty();
     assertThat(snapshot.limited()).isFalse();
+  }
+
+  @Test void retryReachesTheRequestedSyslogBehindTheGlobalPairLimitAndRetainsOtherSensorsProof() throws Exception {
+    // Each of these source pairs has ten ports over the whole slice, but no five-minute pattern.
+    for (int i = 0; i < 64; i++) {
+      String sensor = "background-"+i;
+      for (int p = 0; p < 10; p++) block(sensor,70*p,400+p);
+    }
+    String selected = "zz-router'1";
+    for (int i = 0; i < 10; i++) {
+      block(selected,i,1000+i);
+      wire("SECURITY_ROUTER",EDGE,30+i,"verified-"+i,"REJ",SRC,DST,1000+i);
+    }
+    flush();
+    Instant until = start.plusSeconds(700);
+    var global = reader.inspect(start,until,until,List.of(),List.of());
+    assertThat(global.limited()).isTrue();
+    assertThat(global.matches()).isEmpty();
+    var retry = reader.inspect(start,until,until,List.of(),List.of(),"SYSLOG:"+selected);
+    assertThat(retry.limited()).isFalse();
+    assertThat(retry.scanned()).isEqualTo(10);
+    assertThat(retry.lastObservationAt()).isEqualTo(start.plusSeconds(9));
+    assertThat(retry.sources()).containsOnlyKeys("SYSLOG:"+selected,"SECURITY_ROUTER:"+EDGE);
+    assertThat(retry.matches()).singleElement().satisfies(m -> {
+      assertThat(m.observer()).isEqualTo(selected);
+      assertThat(m.priority()).isEqualTo("P2");
+      assertThat(m.evidence()).anyMatch(e -> e.source().equals(EDGE) && e.relation().equals("DIRECT"));
+    });
+    var missing = reader.inspect(start,until,until,List.of(),List.of(),"SYSLOG:absent");
+    assertThat(missing.matches()).isEmpty();
+    assertThat(missing.sources()).containsOnlyKeys("SECURITY_ROUTER:"+EDGE);
+    assertThat(missing.scanned()).isZero();
+  }
+
+  @Test void authenticatedRetryReportsTheSelectedInputBeyondTheStatusListingLimit() throws Exception {
+    for (int i = 0; i < 256; i++)
+      wire("SECURITY_ROUTER","edge-"+i,30,"conn-"+i,"SF",SRC,DST,443);
+    wire("SECURITY_ROUTER","target",1,"target-conn","SF",SRC,DST,443);
+    flush();
+    Instant until = start.plusSeconds(60);
+    var global = reader.inspect(start,until,until,List.of(),List.of());
+    assertThat(global.limited()).isTrue();
+    assertThat(global.sources()).doesNotContainKey("SECURITY_ROUTER:target");
+    var retry = reader.inspect(start,until,until,List.of(),List.of(),"SECURITY_ROUTER:target");
+    assertThat(retry.sources()).containsEntry("SECURITY_ROUTER:target",start.plusSeconds(1));
+    assertThat(retry.limited()).isFalse();
+    assertThat(retry.matches()).isEmpty();
   }
 
   private Map<String,Object> block(String sensor,int second,int port) {

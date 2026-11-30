@@ -94,7 +94,36 @@ final class FirewallHuntSql {
 
   record Coverage(Map<String,Instant> sources, Instant lastDrop, long scanned, boolean limited) {}
 
-  Coverage coverage(Instant from,Instant until) {
+  record SourceFilter(String route, String sensor) {
+    static SourceFilter of(String source) {
+      if (source == null) return new SourceFilter("", "");
+      int separator = source.indexOf(':');
+      String prefix = separator < 0 ? "" : source.substring(0,separator);
+      String route = switch (prefix) {
+        case "SYSLOG", "SECURITY_ROUTER" -> prefix;
+        case "AGENT", "AGENT_AUTH", "AGENT_INBOUND" -> "AGENT";
+        default -> "";
+      };
+      // An unprefixed transport sender can itself be an IPv6 literal.
+      String sensor = route.isEmpty() ? source : source.substring(separator+1);
+      if (sensor.isBlank()) throw new IllegalArgumentException("재검사할 수집원 ID가 필요합니다.");
+      return new SourceFilter(route.isEmpty() ? "SYSLOG" : route, sensor);
+    }
+
+    String restrictDrops(HuntSql parameters) {
+      return route.equals("SYSLOG") ? " AND raw.source_id=" + bind(parameters,sensor) : "";
+    }
+
+    String coverageOrder(HuntSql parameters) {
+      if (route.isEmpty() || route.equals("SYSLOG")) return "";
+      // Keep the selected authenticated input visible even beyond the source listing limit.
+      // Its signal-specific timestamp still comes exclusively from matching native records.
+      return "(route=" + bind(parameters,route) + " AND sensor=" + bind(parameters,sensor) + ") DESC,";
+    }
+  }
+
+  Coverage coverage(Instant from,Instant until,SourceFilter selected) {
+    var params = new HuntSql(storage.database());
     var rows = read("""
         SELECT route,sensor,toUnixTimestamp64Milli(last_seen) AS last_ms,
           toUnixTimestamp64Milli(auth_seen) AS auth_ms,toUnixTimestamp64Milli(inbound_seen) AS inbound_ms,
@@ -104,10 +133,10 @@ final class FirewallHuntSql {
           maxOrNullIf(raw.observed_at,route='AGENT' AND %s AND %s!='' AND %s>0) AS auth_seen,
           maxOrNullIf(raw.observed_at,route='AGENT' AND %s AND %s!='' AND %s>0 AND %s!='' AND %s>0) AS inbound_seen
           %s AND ((%s) OR (%s) OR (%s)) GROUP BY route,sensor)
-        ORDER BY route,last_seen DESC,sensor LIMIT %d BY route
+        ORDER BY route,%s last_seen DESC,sensor LIMIT %d BY route
         """.formatted(NATIVE_LOGIN,ip(REMOTE_IP),port(REMOTE_PORT),INBOUND,ip(REMOTE_IP),port(REMOTE_PORT),
-            ip(LOCAL_IP),port(LOCAL_PORT),range(from,until),ASUS,ROUTER,AGENT,SOURCE_LIMIT+1),
-        new HuntSql(storage.database()),"coverage");
+            ip(LOCAL_IP),port(LOCAL_PORT),range(from,until),ASUS+selected.restrictDrops(params),ROUTER,AGENT,
+            selected.coverageOrder(params),SOURCE_LIMIT+1),params,"coverage");
     var sources = new LinkedHashMap<String,Instant>();
     var counts = new HashMap<String,Integer>();
     Instant last = null;
@@ -115,7 +144,13 @@ final class FirewallHuntSql {
     boolean limited = false;
     for (var row : rows) {
       String route = str(row,"route");
-      if (counts.merge(route,1,Integer::sum)>SOURCE_LIMIT) { limited=true; continue; }
+      if (counts.merge(route,1,Integer::sum)>SOURCE_LIMIT) {
+        // A targeted query selects its SYSLOG inputs before grouping, or sorts the chosen
+        // authenticated observer first. Other source names omitted from this status list
+        // do not truncate the actual packet / authentication reads below.
+        if (selected.route().isEmpty()) limited = true;
+        continue;
+      }
       String sensor = str(row,"sensor");
       sources.put(route+":"+sensor,ms(row,"last_ms"));
       if (row.get("auth_ms") != null) sources.put("AGENT_AUTH:"+sensor,ms(row,"auth_ms"));
@@ -125,14 +160,16 @@ final class FirewallHuntSql {
     return new Coverage(Map.copyOf(sources),last,scanned,limited);
   }
 
-  List<Scope> scopes(Instant from,Instant until) {
+  List<Scope> scopes(Instant from,Instant until,SourceFilter selected) {
     // A pair that cannot have ten distinct ports over the entire bounded period cannot fire
     // in a sliding five-minute subset. Only qualifying pairs are read back as individual packets.
+    var params = new HuntSql(storage.database());
     String sql = "SELECT raw.source_id AS sensor,"+ip(token("SRC"))+" AS src,"+ip(token("DST"))+" AS dst"
         +range(from.minusSeconds(FirewallAccessDetector.BURST_SECONDS),until)+" AND "+VALID_DROP
+        +selected.restrictDrops(params)
         +" GROUP BY sensor,src,dst HAVING uniqUpTo(9)("+port(token("DPT"))+") >= 10 AND max(raw.observed_at)>="+time(from)
         +" ORDER BY sensor,src,dst LIMIT "+(MAX_SCOPES+1);
-    return read(sql,new HuntSql(storage.database()),"groups").stream()
+    return read(sql,params,"groups").stream()
         .map(r -> new Scope(str(r,"sensor"),str(r,"src"),str(r,"dst"))).toList();
   }
 
