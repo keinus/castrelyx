@@ -40,7 +40,7 @@ class PriorityHuntControllerTest {
   @BeforeEach
   void resetQueue() {
     db.update("delete from hunt_priority_cases where merged_into is null");
-    db.update("update hunt_priority_state set scan_status='WAITING',scan_message='',last_attempt_at=null,last_success_at=null where id=1");
+    db.update("update hunt_priority_state set scan_status='WAITING',scan_message='',last_attempt_at=null,last_success_at=null,coverage_json=null where id=1");
   }
 
   private Cookie login(Role role) {
@@ -79,6 +79,109 @@ class PriorityHuntControllerTest {
 
   private void publish(int offset, PriorityHunt.Match... matches) {
     store.publish(START.plusSeconds(offset), new PriorityHunt.Scan("READY", "완료", List.of(matches)));
+  }
+
+  @Test void automaticOverviewSeparatesRecentCandidatesFromWeakActivityAndOldCases() throws Exception {
+    publish(-90000, match("older", null, -90100, -90090, "old-wire"));
+    var weak = new PriorityHunt.Match("blocked", "여러 포트 차단", null, null, "192.0.2.4",
+        "192.0.2.7", "router", "P3", "LOW", START.minusSeconds(80), START.minusSeconds(55), 10,
+        List.of("차단 관측"), List.of("후속 연결 확인 중"), List.of(), List.of(), "FIREWALL_ACCESS",
+        "ip", "192.0.2.7", "UNKNOWN", List.of());
+    var candidate = match("candidate", null, -45, -30, "recent-wire");
+    store.publish(START.minusSeconds(3), new PriorityHunt.Scan("PARTIAL", "일부 자료 부족",
+        List.of(weak, candidate), List.of(new PriorityHunt.Coverage("ACCOUNT_SEQUENCE","PARTIAL","프로세스 자료 부족",START.minusSeconds(10)))));
+    var response = mvc.perform(get(BASE + "/overview").cookie(login(Role.VIEWER))).andReturn().getResponse();
+    assertThat(response.getStatus()).isEqualTo(200);
+    JsonNode home = json.readTree(response.getContentAsByteArray());
+    assertThat(home.path("status").asText()).isEqualTo("PARTIAL");
+    assertThat(home.path("recentCount").asLong()).isEqualTo(1);
+    assertThat(home.path("activityCount").asLong()).isEqualTo(1);
+    assertThat(home.path("cases")).hasSize(1);
+    assertThat(home.at("/cases/0/match/groupKey").asText()).isEqualTo("candidate");
+    assertThat(home.at("/activities/0/match/groupKey").asText()).isEqualTo("blocked");
+    assertThat(home.at("/activities/0/followUp/status").asText()).isEqualTo("TRACKING");
+    assertThat(home.at("/coverage/0/message").asText()).contains("프로세스");
+    assertThat(home.path("openP1").isIntegralNumber()).isTrue();
+    assertThat(java.time.Duration.between(Instant.parse(home.path("windowFrom").asText()),
+        Instant.parse(home.path("windowUntil").asText()))).isEqualTo(java.time.Duration.ofDays(1));
+  }
+
+  @Test void followUpRequiresTheObservedAssetSourceAndFullIntervalAndRetainsLateCorroboration() throws Exception {
+    var viewer = login(Role.VIEWER);
+    var start = START.minusSeconds(4000);
+    var login = new PriorityHunt.Evidence("login", "endpoint", "auth.login.success", start.plusSeconds(60), "로그인 성공");
+    var candidate = new PriorityHunt.Match("account", "계정 행위", "machine", "Machine", null, null,
+        "endpoint", "P2", "MEDIUM", start, login.at(), 1, List.of("로그인 확인"), List.of(),
+        List.of(login), List.of("login"), "ACCOUNT_SEQUENCE", "account", "person", "CONFIRMED", List.of());
+    store.publish(start.plusSeconds(80), new PriorityHunt.Scan("READY", "확인", List.of(candidate)));
+    var due = start.plusSeconds(1800);
+    var other = accountLane(start, due, "AGENT:other", "machine", "READY");
+    store.publish(due, new PriorityHunt.Scan("READY", "확인", List.of(), List.of(other)));
+    var first = overview(viewer).at("/cases/0");
+    String id = first.path("id").asText();
+    assertThat(first.at("/followUp/status").asText()).isEqualTo("INSUFFICIENT_DATA");
+    assertThat(first.at("/followUp/windowEnd").asText()).isEqualTo(due.toString());
+    var incomplete = accountLane(start.plusSeconds(30), due, "AGENT:endpoint", "machine", "READY");
+    store.publish(due.plusSeconds(60), new PriorityHunt.Scan("READY", "확인", List.of(), List.of(incomplete)));
+    assertThat(overview(viewer).at("/cases/0/followUp/status").asText()).isEqualTo("INSUFFICIENT_DATA");
+    var rebound = accountLane(start, due, "AGENT:endpoint", "other-machine", "READY");
+    store.publish(due.plusSeconds(120), new PriorityHunt.Scan("READY", "확인", List.of(), List.of(rebound)));
+    assertThat(overview(viewer).at("/cases/0/followUp/status").asText()).isEqualTo("INSUFFICIENT_DATA");
+    var complete = accountLane(start, due, "AGENT:endpoint", "machine", "READY");
+    var missingProcess = accountLane(start, due, "AGENT:endpoint", "machine", "PARTIAL");
+    store.publish(due.plusSeconds(150), new PriorityHunt.Scan("PARTIAL", "프로세스 입력 부족", List.of(), List.of(missingProcess)));
+    assertThat(overview(viewer).at("/cases/0/followUp/status").asText()).isEqualTo("INSUFFICIENT_DATA");
+    var separateGap = new PriorityHunt.Coverage("ACCOUNT_SEQUENCE", "PARTIAL", "다른 자산 입력 부족", due,
+        start, due, 4L, 0L, List.of(complete.sources().getFirst(), new PriorityHunt.SourceCoverage("AGENT:other", "other-machine", "PARTIAL", due, "프로세스 입력 부족")));
+    store.publish(due.plusSeconds(180), new PriorityHunt.Scan("PARTIAL", "확인", List.of(), List.of(separateGap)));
+    var closed = overview(viewer).at("/cases/0");
+    assertThat(closed.at("/followUp/status").asText()).isEqualTo("NO_ADDITIONAL_EVIDENCE");
+    assertThat(closed.at("/followUp/coverageFrom").asText()).isEqualTo(start.toString());
+    assertThat(closed.at("/followUp/coverageUntil").asText()).isEqualTo(due.toString());
+    var sudo = new PriorityHunt.Evidence("sudo", "endpoint", "auth.privilege.sudo", start.plusSeconds(90), "root 권한 실행");
+    var enriched = candidate.withEvidence(List.of(login, sudo), List.of());
+    store.publish(due.plusSeconds(240), new PriorityHunt.Scan("READY", "확인", List.of(enriched), List.of(complete)));
+    var updated = overview(viewer).at("/cases/0");
+    assertThat(updated.path("id").asText()).isEqualTo(id);
+    assertThat(updated.at("/followUp/status").asText()).isEqualTo("CORROBORATED");
+    assertThat(updated.at("/followUp/actor").asText()).isEqualTo("Castrelyx");
+    assertThat(updated.at("/followUpHistory/1/status").asText()).isEqualTo("NO_ADDITIONAL_EVIDENCE");
+    store.publish(due.plusSeconds(300), new PriorityHunt.Scan("READY", "확인", List.of(enriched), List.of(complete)));
+    assertThat(overview(viewer).at("/cases/0/followUpHistory")).isEqualTo(updated.path("followUpHistory"));
+  }
+
+  private PriorityHunt.Coverage accountLane(Instant from, Instant until, String source, String asset, String status) {
+    return json.convertValue(Map.of("detector", "ACCOUNT_SEQUENCE", "status", "READY", "message", "확인",
+        "from", from.toString(), "until", until.toString(), "examined", 4, "matches", 0,
+        "sources", List.of(Map.of("source", source, "assetUid", asset, "status", status,
+            "lastObservationAt", until.toString(), "message", "수집 범위"))), PriorityHunt.Coverage.class);
+  }
+
+  private JsonNode overview(Cookie actor) throws Exception {
+    var response = mvc.perform(get(BASE + "/overview").cookie(actor)).andReturn().getResponse();
+    assertThat(response.getStatus()).isEqualTo(200);
+    return json.readTree(response.getContentAsByteArray());
+  }
+
+  @Test void overviewCountsOutsideDisplayLimitAndProjectsLegacyEvidenceThroughRoleMasking() throws Exception {
+    var candidates = new ArrayList<PriorityHunt.Match>();
+    for (int i = 0; i < 104; i++) candidates.add(match("group-" + i, null, -400 + i, -390 + i, "wire-" + i));
+    store.publish(START.minusSeconds(30), new PriorityHunt.Scan("READY", "확인", candidates));
+    var sensitive = new PriorityHunt.Evidence("cmd", "endpoint", "command_line", START.minusSeconds(6), "run --token=private-example");
+    publish(-4, match("legacy-snapshot", null, -14, -6, "raw-flow-id").withEvidence(List.of(sensitive), List.of()));
+    String id = store.list(null).cases().getFirst().id();
+    var snapshot = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(db.queryForObject(
+        "select match_json from hunt_priority_cases where id=?", String.class, id));
+    snapshot.put("event_json", "stale-private-event");
+    db.update("update hunt_priority_cases set match_json=? where id=?", snapshot.toString(), id);
+    var home = overview(login(Role.VIEWER));
+    assertThat(home.path("recentCount").asInt()).isEqualTo(105);
+    assertThat(home.path("cases")).hasSize(100);
+    assertThat(home.toString()).doesNotContain("stale-private-event", "raw-flow-id", "private-example");
+    assertThat(home.at("/cases/0/match/evidence/0/summary").asText()).contains("권한");
+    var operator = overview(login(Role.OPERATOR));
+    assertThat(operator.at("/cases/0/match/evidence/0/summary").asText()).contains("run", "[마스킹]");
+    assertThat(operator.toString()).doesNotContain("private-example");
   }
 
   @Test
@@ -268,7 +371,9 @@ class PriorityHuntControllerTest {
     publish(10, match("old", null, 0, 1, "original"));
     assertThatThrownBy(() -> publish(20, match("valid", "a", 3, 4, "before-failure"),
         match("x".repeat(65), null, 5, 6, "after-failure")))
-        .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        .isInstanceOfSatisfying(org.springframework.dao.DataAccessException.class, failure ->
+            assertThat(failure.getMostSpecificCause()).isInstanceOfSatisfying(java.sql.SQLException.class,
+                sql -> assertThat(sql.getSQLState()).isEqualTo("22001")));
     var queue = store.list(null);
     assertThat(queue.lastSuccessAt()).isEqualTo(START.plusSeconds(10));
     assertThat(queue.cases()).hasSize(1);
@@ -311,6 +416,67 @@ class PriorityHuntControllerTest {
     assertThat(store.list("asset-0").message()).doesNotContain("100");
     publish(5010,match("historical", "newly-affected", -300, -200, "older-observation"));
     assertThat(store.list(null).cases().getFirst().match().assetUid()).isEqualTo("newly-affected");
+  }
+
+
+  @Test void sharedPinnedPriorityCaseMasksBothItsEvidenceAndExactExportCopyForTheReader() throws Exception {
+    var command = new PriorityHunt.Evidence("cmd", "endpoint", "command_line", START.minusSeconds(3), "run --token=private-pin-secret");
+    publish(-2, match("raw-pin", null, -5, -3, "pin-wire").withEvidence(List.of(command), List.of()));
+    String caseId = store.list(null).cases().getFirst().id();
+    Cookie operator = login(Role.OPERATOR), viewer = login(Role.VIEWER);
+    String investigation = open(BASE + "/" + caseId + "/investigation", operator, csrf(operator));
+    db.update("update hunt_resources set shared=true where id=?", investigation);
+    String stored = db.queryForObject("select snapshot_json from hunt_evidence where investigation_id=?", String.class, investigation);
+    var legacy = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(stored);
+    ((com.fasterxml.jackson.databind.node.ObjectNode) legacy.path("candidate")).put("raw_log", "hidden-legacy-field");
+    ((com.fasterxml.jackson.databind.node.ObjectNode) legacy.at("/candidate/evidence/0")).put("oldEventBody", "unapproved-event-payload");
+    stored = json.writeValueAsString(legacy);
+    String digest = HuntWorkspace.hash(stored);
+    db.update("update hunt_evidence set snapshot_json=?,sha256=? where investigation_id=?", stored, digest, investigation);
+    String path = "/api/security/hunt/v2/investigations/" + investigation;
+    for (Cookie actor : List.of(operator, viewer)) {
+      var proofResponse = mvc.perform(get(path + "/evidence").cookie(actor)).andReturn().getResponse();
+      assertThat(proofResponse.getStatus()).isEqualTo(200);
+      var proof = json.readTree(proofResponse.getContentAsByteArray()).get(0);
+      var rawCopy = proof.path("snapshotJson").asText();
+      assertThat(rawCopy).doesNotContain("private-pin-secret", "hidden-legacy-field", "unapproved-event-payload");
+      assertThat(json.readTree(rawCopy)).isEqualTo(proof.path("snapshot"));
+      assertThat(proof.path("sha256").asText()).isEqualTo(digest);
+      assertThat(proof.path("exportSha256").asText()).isEqualTo(HuntWorkspace.hash(rawCopy));
+      if (actor == viewer) assertThat(rawCopy).contains("원문 조회 권한 필요").doesNotContain("run --token");
+      else assertThat(rawCopy).contains("run --token=[마스킹]");
+    }
+    var exportResponse = mvc.perform(get(path + "/export").cookie(operator)).andReturn().getResponse();
+    assertThat(exportResponse.getStatus()).isEqualTo(200);
+    assertThat(new String(exportResponse.getContentAsByteArray(), java.nio.charset.StandardCharsets.UTF_8))
+        .contains("[마스킹]").doesNotContain("private-pin-secret", "hidden-legacy-field", "unapproved-event-payload");
+    assertThat(db.queryForObject("select snapshot_json from hunt_evidence where investigation_id=?", String.class, investigation))
+        .isEqualTo(stored);
+  }
+
+  @Test void overviewCountsUnresolvedCurrentP1AcrossAllDatesAndLinksTheCanonicalIncident() throws Exception {
+    var viewer = login(Role.VIEWER);
+    long baseline = overview(viewer).path("openP1").asLong();
+    publish(-2, match("recent-link", null, -10, -3, "wire-link"));
+    String caseId = store.list(null).cases().getFirst().id();
+    String linked = seedIncident(caseId, "ACKNOWLEDGED", "P1", null);
+    seedIncident(null, "OPEN", "P1", null);
+    seedIncident(null, "OPEN", "P2", null);
+    seedIncident(null, "RESOLVED", "P1", null);
+    seedIncident(null, "OPEN", "P1", linked);
+    var home = overview(viewer);
+    assertThat(home.path("openP1").asLong()).isEqualTo(baseline + 2);
+    assertThat(home.at("/cases/0/incidentId").asText()).isEqualTo(linked);
+  }
+
+  private String seedIncident(String caseId, String status, String priority, String merged) {
+    var at = java.sql.Timestamp.from(START.minus(5, java.time.temporal.ChronoUnit.DAYS));
+    String id = UUID.randomUUID().toString();
+    db.update("""
+        insert into security_incidents(id,case_id,merged_into,title,asset_uid,destination_ip,flow_count,first_seen_at,
+          last_seen_at,opened_at,status,current_priority,match_json) values(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, id, caseId, merged, "과거 사건", "asset", "1.1.1.1", 7, at, at, at, status, priority, "{}");
+    return id;
   }
 
   private String csrf(Cookie actor) throws Exception {
