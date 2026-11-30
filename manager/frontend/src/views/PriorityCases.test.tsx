@@ -19,6 +19,17 @@ afterEach(() => {
 });
 
 describe('priority case scope and freshness', () => {
+  it('only describes a linked sensor warning when it is present in the original evidence', async () => {
+    vi.spyOn(huntApi, 'priorityCases').mockResolvedValue({ ...ready, cases: [{ id: 'new-destination', match: {
+      ...ready.cases[0].match, title: '새 목적지 반복 관측', detectionKind: 'NEW_DESTINATION_PERIODIC',
+      evidence: [{ id: 'connection', at, source: 'router', kind: 'zeek.conn', relation: 'DIRECT', summary: '라우터 연결 기록' }],
+    } }] });
+    render(<PriorityCases role="VIEWER" />);
+    const card = within(await screen.findByRole('article'));
+    expect(card.getByText(/라우터가 출발지/)).toHaveTextContent('연결 20건');
+    expect(card.queryByText(/한 연결에서 경고/)).toBeNull();
+  });
+
   it.each([
     ['ACCOUNT_SEQUENCE', 'account', 'example\\analyst', '계정', '관측 이벤트 8건'],
     ['IOC_OBSERVATION', 'sha256', 'a'.repeat(64), 'SHA-256', '지표 관측 8건'],

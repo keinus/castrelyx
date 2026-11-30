@@ -337,15 +337,28 @@ export class HuntRequestError extends Error {
     super(message);
   }
 }
+export function huntAccessDenied(error: unknown) {
+  return error instanceof HuntRequestError && (error.status === 401 || error.status === 403);
+}
+export type HuntFollowUp = {
+  status: 'TRACKING' | 'NO_ADDITIONAL_EVIDENCE' | 'INSUFFICIENT_DATA' | 'CORROBORATED' | 'EXPLAINED';
+  message: string; checkedAt: string; windowFrom?: string | null; windowEnd: string | null;
+  actor?: string; version?: number; detector?: string; source?: string | null;
+  coverageFrom?: string | null; coverageUntil?: string | null; coverageStatus?: string | null;
+  assetUid?: string | null; priority?: string; evidence?: Omit<PriorityCase['match']['evidence'][number], 'summary'>[]; gaps?: string[];
+};
 export type PriorityCase = {
   id: string;
+  incidentId?: string | null;
+  followUp?: HuntFollowUp | null;
+  followUpHistory?: HuntFollowUp[] | null;
   relatedCaseIds?: string[] | null;
   changeReason?: string | null;
   changedAt?: string | null;
   match: {
     groupKey: string;
     title: string;
-    detectionKind?: "IP_PERIODIC" | "NEW_DESTINATION_PERIODIC" | "ACCOUNT_SEQUENCE" | "IOC_OBSERVATION" | null;
+    detectionKind?: "IP_PERIODIC" | "NEW_DESTINATION_PERIODIC" | "ACCOUNT_SEQUENCE" | "IOC_OBSERVATION" | "FIREWALL_ACCESS" | null;
     subjectType?: string | null;
     subject?: string | null;
     attribution?: "CONFIRMED" | "CANDIDATE" | "AMBIGUOUS" | "UNKNOWN" | null;
@@ -355,8 +368,8 @@ export type PriorityCase = {
     sourceIp: string | null;
     destinationIp: string | null;
     observer: string | null;
-    priority: "P1" | "P2";
-    confidence: "HIGH" | "MEDIUM";
+    priority: "P1" | "P2" | "P3";
+    confidence: "HIGH" | "MEDIUM" | "LOW";
     firstSeenAt: string;
     lastSeenAt: string;
     flowCount: number;
@@ -373,13 +386,24 @@ export type PriorityCase = {
     }[];
   };
 };
+export type HuntSourceCoverage = {
+  source: string; assetUid?: string | null; status: string; lastObservationAt: string | null; message?: string | null;
+};
+export type HuntCoverage = {
+  detector: string; status: string; message: string; lastObservationAt: string | null;
+  lastSuccessAt?: string | null;
+  from?: string | null; until?: string | null; examined?: number | null; matches?: number | null; sources?: HuntSourceCoverage[] | null;
+};
 export type PriorityCaseQueue = {
   status: "WAITING" | "READY" | "PARTIAL" | "DELAYED" | "NEEDS_CONFIGURATION" | "FAILED";
   message: string;
   lastAttemptAt: string | null;
   lastSuccessAt: string | null;
   cases: PriorityCase[];
-  coverage?: { detector: string; status: string; message: string; lastObservationAt: string | null }[] | null;
+  coverage?: HuntCoverage[] | null;
+};
+export type HuntOverview = PriorityCaseQueue & {
+  windowFrom: string; windowUntil: string; openP1: number; recentCount: number; activityCount?: number; activities: PriorityCase[];
 };
 async function token(signal?: AbortSignal): Promise<string> {
   const response = await fetch(`${root}/session`, { credentials: "include", signal });
@@ -419,22 +443,34 @@ export type SecurityIncident = {
   id: string;
   caseId: string;
   title: string;
-  priority: 'P1';
+  priority: 'P1' | 'P2';
   status: IncidentStatus;
   assetUid: string | null;
   assetName: string | null;
-  destinationIp: string;
-  flowCount: number;
+  destinationIp: string | null;
+  flowCount: number | null;
+  detectionKind?: string;
+  subjectType?: string;
+  subject?: string | null;
+  evidenceCount?: number;
+  attribution?: string;
+  initialPriority?: 'P1';
+  initialAssetUid?: string | null;
+  assessmentVersion?: number;
+  assessedAt?: string | null;
   firstSeenAt: string;
   lastSeenAt: string;
   openedAt: string;
   acknowledgedBy: string | null;
   resolvedBy: string | null;
-  notificationStatus: 'PENDING' | 'RETRY' | 'SENDING' | 'SENT' | 'INBOX';
+  notificationStatus: 'PENDING' | 'RETRY' | 'SENDING' | 'SENT' | 'INBOX' | 'HELD' | 'UNCERTAIN';
   notifiedAt: string | null;
   notificationAttempts: number;
 };
-export type IncidentDetail = SecurityIncident & { match: PriorityCase['match'] };
+export type IncidentDetail = SecurityIncident & {
+  match: PriorityCase['match'];
+  assessments?: { version: number; priority: string; attribution: string; assetUid: string | null; at: string; reason: string }[];
+};
 export type InboxNotification = { incidentId: string; title: string; receivedAt: string };
 export type IncidentPage = {
   items: SecurityIncident[]; total: number; openCount: number; notificationConfigured: boolean;
@@ -455,6 +491,7 @@ export const incidentApi = {
     request<IncidentDetail>('/' + encodeURIComponent(id) + '/' + action, {}, 'POST', signal, incidentsPath),
 };
 export const huntApi = {
+  overview: (signal?: AbortSignal) => request<HuntOverview>("/priority-cases/overview", undefined, "GET", signal),
   priorityCases: (assetUid?: string, signal?: AbortSignal) =>
     request<PriorityCaseQueue>(
       "/priority-cases" + (assetUid ? "?" + new URLSearchParams({ assetUid }) : ""),

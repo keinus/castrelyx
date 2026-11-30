@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { huntApi, HuntRequestError, type HuntResource, type PriorityCase, type PriorityCaseQueue } from '../lib/huntApi';
+import { huntApi, type HuntResource, type PriorityCase } from '../lib/huntApi';
+import { usePriorityHunt } from '../lib/usePriorityHunt';
 import type { Role } from '../lib/types';
-import { CaseFacts, detectorLabels, EvidenceTimeline, RecordedTime, type CaseAssets } from './PriorityCaseDetails';
+import { CaseFacts, caseReason, detectorLabels, EvidenceTimeline, OpenInvestigationButton, RecordedTime, type CaseAssets } from './PriorityCaseDetails';
 import { HuntHelp } from './HuntHelp';
 import './priority-cases.css';
 
@@ -16,9 +17,6 @@ const statusLabels = {
 };
 
 const pageSize = 5;
-function accessDenied(error: unknown) {
-  return error instanceof HuntRequestError && (error.status === 401 || error.status === 403);
-}
 type QueueProps = {
   assetUid?: string;
   assets?: CaseAssets;
@@ -32,55 +30,16 @@ export function PriorityCases(props: QueueProps) {
 }
 
 function CaseList({ assetUid, assets, onOpenAsset, role, onOpenInvestigation }: QueueProps) {
-  const [queue, setQueue] = useState<PriorityCaseQueue | null>(null);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const read = useCallback(async (signal: AbortSignal) => {
+    const result = await huntApi.priorityCases(assetUid, signal);
+    if (!result || !Object.hasOwn(statusLabels, result.status) || !Array.isArray(result.cases)) {
+      throw new Error('우선 조사 응답 형식을 확인할 수 없습니다.');
+    }
+    return result;
+  }, [assetUid]);
+  const { data: queue, error, loading, refresh, clearRestrictedData } = usePriorityHunt(read);
   const [page, setPage] = useState(0);
   const [target, setTarget] = useState<{ id: string } | null>(null);
-  const currentRead = useRef<AbortController | null>(null);
-  const refresh = useCallback(async () => {
-    if (currentRead.current) return;
-    const request = new AbortController();
-    currentRead.current = request;
-    setLoading(true);
-    try {
-      const result = await huntApi.priorityCases(assetUid, request.signal);
-      if (request.signal.aborted) return;
-      if (!result || !Object.hasOwn(statusLabels, result.status) || !Array.isArray(result.cases)) {
-        throw new Error('우선 조사 응답 형식을 확인할 수 없습니다.');
-      }
-      setQueue(result);
-      setError('');
-    } catch (cause) {
-      if (!request.signal.aborted) {
-        if (accessDenied(cause)) setQueue(null);
-        setError(cause instanceof Error ? cause.message : '서버 응답을 확인하세요.');
-      }
-    } finally {
-      if (!request.signal.aborted) {
-        currentRead.current = null;
-        setLoading(false);
-      }
-    }
-  }, [assetUid]);
-
-  useEffect(() => {
-    void refresh();
-    const handle = window.setInterval(() => void refresh(), 60_000);
-    return () => {
-      window.clearInterval(handle);
-      currentRead.current?.abort();
-      currentRead.current = null;
-    };
-  }, [refresh]);
-
-  function clearRestrictedData(message: string) {
-    currentRead.current?.abort();
-    currentRead.current = null;
-    setLoading(false);
-    setQueue(null);
-    setError(message);
-  }
   const cases = (queue?.cases ?? []).filter(({ match }) => !assetUid ||
     (match.assetUid === assetUid && (match.attribution === 'CONFIRMED' || (!match.detectionKind && !match.attribution))));
   const pageCount = Math.ceil(cases.length / pageSize);
@@ -97,7 +56,7 @@ function CaseList({ assetUid, assets, onOpenAsset, role, onOpenInvestigation }: 
       <header className="priority-header">
         <div>
           <h3>{assetUid ? '이 자산의 우선 조사' : '우선 조사 목록'}</h3>
-          <p>계정 활동, 주기적 통신, 위협 지표 관측에서 찾은 조사 후보입니다.</p>
+          <p>자동 헌팅에서 찾은 사건과 조사 후보입니다.</p>
         </div>
         <button type="button" disabled={loading} onClick={() => void refresh()} aria-label="우선 조사 새로고침">
           <RefreshCw size={14} aria-hidden="true" />새로고침
@@ -150,9 +109,6 @@ function CaseCard({ item: { id, match, changedAt, changeReason }, assets, onOpen
   onOpen?: QueueProps['onOpenInvestigation'];
   onRestricted: (message: string) => void;
 }) {
-  const request = useRef<AbortController | null>(null);
-  const [opening, setOpening] = useState(false);
-  const [error, setError] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
   const details = useRef<HTMLDetailsElement>(null);
   useLayoutEffect(() => {
@@ -161,43 +117,10 @@ function CaseCard({ item: { id, match, changedAt, changeReason }, assets, onOpen
       heading.current?.focus();
     }
   }, [target]);
-  useEffect(() => () => request.current?.abort(), []);
-  const periodic = !match.detectionKind || match.detectionKind === 'IP_PERIODIC';
-  const agentReason = periodic && match.priority === 'P1' && match.assetUid
-    ? match.reasons.find(reason => reason.includes('Agent'))
-    : undefined;
-  const primaryReason = agentReason ?? (periodic ? match.reasons.find(reason => /간격|반복|주기/.test(reason)) : undefined) ?? match.reasons[0];
+  const primaryReason = caseReason(match);
   const direct = match.evidence.filter(event => event.relation === 'DIRECT').length;
   const derived = match.evidence.filter(event => event.relation === 'DERIVED').length;
   const contextual = match.evidence.filter(event => event.relation === 'CONTEXT').length;
-
-  async function start() {
-    if (request.current || !onOpen) return;
-    const controller = new AbortController();
-    request.current = controller;
-    setOpening(true);
-    setError('');
-    try {
-      const link = await huntApi.startPriorityInvestigation(id, controller.signal);
-      if (controller.signal.aborted) return;
-      if (!link?.id) throw new Error('연결된 조사 ID를 확인할 수 없습니다.');
-      const resource = await huntApi.resource('investigation', link.id, controller.signal);
-      if (controller.signal.aborted) return;
-      if (resource.id !== link.id || resource.kind !== 'investigation' || !resource.body) throw new Error('연결된 조사 기록을 확인할 수 없습니다.');
-      onOpen(resource);
-    } catch (cause) {
-      if (!controller.signal.aborted) {
-        const message = cause instanceof Error ? cause.message : '조사를 열지 못했습니다.';
-        if (accessDenied(cause)) onRestricted(message);
-        else setError(message);
-      }
-    } finally {
-      if (!controller.signal.aborted) {
-        request.current = null;
-        setOpening(false);
-      }
-    }
-  }
 
   return <article className="priority-case">
     <header className="priority-case-head">
@@ -215,9 +138,8 @@ function CaseCard({ item: { id, match, changedAt, changeReason }, assets, onOpen
         </div>
         <h4 tabIndex={-1} ref={heading}>{match.title}</h4>
       </div>
-      {onOpen && <button type="button" className="cc-primary" disabled={opening} onClick={() => void start()}>{opening ? '조사 여는 중…' : '조사 시작'}</button>}
+      {onOpen && <OpenInvestigationButton id={id} onOpen={onOpen} onRestricted={onRestricted} />}
     </header>
-    {error && <p className="priority-error" role="alert">{error}</p>}
     <CaseFacts match={match} assets={assets} onOpenAsset={onOpenAsset} />
     <dl className="priority-assessment">
       {primaryReason && <div><dt>관측 당시 근거</dt><dd>{primaryReason}</dd></div>}

@@ -500,7 +500,7 @@ function ViewSwitch({
       const activeOperational = alerts.filter(alert => alert.status === 'ACTIVE').length;
       const titles = { inbox: '공용 보안 사건함', operational: '운영 알림', priority: '우선 조사' };
       const subtitles = {
-        inbox: '위협 IP로 반복 통신한 자산의 P1 사건과 당직 대응 상태를 확인합니다.',
+        inbox: '자동 헌팅이 발행한 공용 사건의 현재 판정, 근거와 당직 대응 상태를 확인합니다.',
         operational: '자산과 서비스에서 발생한 알림을 확인하고 처리합니다.',
         priority: '관측된 근거를 검토하고 조사할 사례를 선택합니다.',
       };

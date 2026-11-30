@@ -26,6 +26,11 @@ export async function mockApi(page: Page, role: 'ADMIN' | 'OPERATOR' | 'VIEWER' 
     await route.fulfill({ json: { items: matches ? [incident] : [], total: matches ? 1 : 0, openCount: incident.status === 'OPEN' ? 1 : 0, notificationConfigured: true } });
   });
   await page.route('/api/security/hunt/v2/session', routeJson({ csrfToken: 'fixture-token' }));
+  await page.route('/api/security/hunt/v2/priority-cases/overview', routeJson({
+    status: 'WAITING', message: '첫 분석을 기다립니다.', lastAttemptAt: null, lastSuccessAt: null,
+    windowFrom: '2026-06-10T13:34:00Z', windowUntil: '2026-06-11T13:34:00Z',
+    recentCount: 0, openP1: 0, cases: [], activities: [], coverage: [],
+  }));
   const path = '/api/security/incidents/' + incidentId;
   await page.route(path, async route => { await route.fulfill({ json: { ...incident, match: incidentMatch } }); });
   for (const action of ['acknowledge', 'resolve']) {

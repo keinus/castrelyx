@@ -6,6 +6,35 @@ import { incidentFixture, incidentId, incidentMatch } from '../tests/incidentFix
 describe('App shell', () => {
   const incidentRoot = '/api/security/incidents';
   const firstPage = incidentRoot + '?limit=50&offset=0';
+  it('opens a corrected account incident at its original link with the account, assessment history and held notice', async () => {
+    window.history.replaceState(null, '', '/#incidents');
+    const item = { ...incidentFixture, detectionKind: 'ACCOUNT_SEQUENCE', subjectType: 'account', subject: 'svc-reports',
+      title: '서비스 계정의 권한 행사', evidenceCount: 7, priority: 'P2', initialPriority: 'P1',
+      assetUid: null, assetName: null, initialAssetUid: 'finance-1', attribution: 'AMBIGUOUS',
+      destinationIp: null, flowCount: null, notificationStatus: 'HELD', status: 'ACKNOWLEDGED', acknowledgedBy: 'oncall' };
+    mockFetch({
+      [firstPage]: { body: { items: [item], openCount: 0, total: 1, notificationConfigured: true, notificationChannel: 'CASTRELYX' } },
+      [incidentRoot + '/' + incidentId]: { body: { ...item,
+        match: { ...incidentMatch, ...item, flowCount: 7, candidateAssets: ['finance-1', 'host-b'] },
+        assessments: [
+          { version: 1, priority: 'P1', attribution: 'CONFIRMED', assetUid: 'finance-1', at: item.openedAt, reason: '최초 자산 귀속 확인' },
+          { version: 2, priority: 'P2', attribution: 'AMBIGUOUS', assetUid: null, at: '2026-11-23T02:00:00Z', reason: '자산 연결 기록 충돌' },
+        ] } },
+    });
+    render(<App bootstrap={{ setupRequired: false, authenticated: true, user: { username: 'reader', role: 'VIEWER' } }} />);
+    const list = within(await screen.findByRole('region', { name: '공용 사건 목록' }));
+    expect(await list.findByText('svc-reports')).toBeVisible();
+    expect(list.getByText('근거 7건')).toBeVisible();
+    expect(list.getByText('귀속 재검토 · 알림 보류')).toBeVisible();
+    expect(list.queryByText(/반복 통신/)).toBeNull();
+    fireEvent.click(list.getByRole('link', { name: item.title }));
+    const detail = within(await screen.findByRole('region', { name: '공용 사건 상세' }));
+    expect(await detail.findByText('자산 연결 기록 충돌')).toBeVisible();
+    expect(detail.getByText('최초 자산 귀속 확인')).toBeVisible();
+    expect(detail.getByText('oncall')).toBeVisible();
+    expect(detail.getByText('귀속 재검토 · 알림 보류')).toBeVisible();
+    expect(window.location.hash).toBe('#incident/' + incidentId);
+  });
   it('shows the Castrelyx destination and preserves the delivery history of each incident', async () => {
     window.history.replaceState(null, '', '/#incidents');
     const inboxItem = { ...incidentFixture, notificationStatus: 'INBOX', notificationAttempts: 0, notifiedAt: '2026-11-22T01:00:00Z' };
@@ -234,12 +263,15 @@ describe('App shell', () => {
     render(<App bootstrap={{ setupRequired: false, authenticated: true, user: { role: 'ADMIN', username: 'admin' } }} />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Hunt' }));
-    expect(await screen.findByRole('heading', { name: 'Threat Hunting' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: '위협 헌팅' })).toBeInTheDocument();
     expect(screen.getByRole('navigation', { name: '탐색 경로' })).toHaveTextContent(/^Hunt$/);
-    expect(screen.getByRole('button', { name: '우선 조사' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('button', { name: '자동 헌팅 결과' })).toHaveAttribute('aria-current', 'page');
     expect(screen.queryByLabelText('공통 조회 조건')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '탐색' }));
-    expect(screen.getByRole('button', { name: '조회 실행' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '분석 도구' }));
+    expect(await screen.findByRole('button', { name: '조회 실행' }, { timeout: 5000 })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /헌팅 시나리오/ })).toBeVisible();
+    expect(screen.getByRole('button', { name: '조사 노트' })).toBeVisible();
+    expect(screen.getByRole('button', { name: '규칙·운영' })).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: '기존 분석' }));
     fireEvent.click(screen.getByRole('button', { name: '전체 기간 원문 검색' }));
     expect(await screen.findByRole('heading', { name: 'Agent Logs' })).toBeInTheDocument();
@@ -250,11 +282,12 @@ describe('App shell', () => {
     );
   });
 
-  it('opens the investigation returned for a priority case from Incidents', async () => {
+  it.each(['Incidents', 'Hunt'])('opens the assigned investigation with its evidence from %s', async entry => {
     const base = '/api/security/hunt/v2';
     const at = new Date().toISOString();
     const fetchMock = mockFetch({
-      [base + '/priority-cases']: { body: { status: 'PARTIAL', message: '일부 Agent 기록이 지연되었습니다.', lastAttemptAt: at, lastSuccessAt: at,
+      [base + '/priority-cases' + (entry === 'Hunt' ? '/overview' : '')]: { body: { status: 'PARTIAL', message: '일부 Agent 기록이 지연되었습니다.', lastAttemptAt: at, lastSuccessAt: at,
+        openP1: 0, recentCount: 1, windowFrom: at, windowUntil: at, activities: [],
         cases: [{ id: 'priority-42', match: { groupKey: 'group-1', title: '반복된 의심 통신', assetUid: 'host-a', assetName: '재무 서버', sourceIp: '192.0.2.9',
           destinationIp: '203.0.113.25', observer: '경계 라우터', priority: 'P2', confidence: 'MEDIUM', firstSeenAt: at, lastSeenAt: at, flowCount: 3,
           reasons: ['등록된 IOC와 목적지 일치'], gaps: ['프로세스 기록 없음'], evidence: [{ id: 'flow1', source: 'Router', kind: 'flow', at, summary: '연결이 관측됨' }] } }] } },
@@ -265,17 +298,21 @@ describe('App shell', () => {
       [base + '/investigations/investigation-9/evidence']: { body: [] },
     });
     render(<App bootstrap={{ setupRequired: false, authenticated: true, user: { role: 'OPERATOR', username: 'analyst' } }} />);
-    fireEvent.click(await screen.findByRole('button', { name: 'Incidents' }));
-    fireEvent.click(screen.getByRole('button', { name: '운영 알림' }));
-    expect(screen.getByRole('heading', { name: '알림 목록' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '우선 조사' }));
-    expect(await screen.findByText('반복된 의심 통신')).toBeVisible();
+    fireEvent.click(await screen.findByRole('button', { name: entry }));
+    if (entry === 'Incidents') {
+      fireEvent.click(screen.getByRole('button', { name: '운영 알림' }));
+      expect(screen.getByRole('heading', { name: '알림 목록' })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '우선 조사' }));
+      expect(await screen.findByText('반복된 의심 통신')).toBeVisible();
+      fireEvent.click(screen.getByText('근거와 타임라인'));
+    } else {
+      fireEvent.click(await screen.findByRole('button', { name: /반복된 의심 통신/ }));
+    }
     expect(screen.getByText('일부 Agent 기록이 지연되었습니다.')).toBeVisible();
-    fireEvent.click(screen.getByText('근거와 타임라인'));
     expect(screen.getByText('프로세스 기록 없음')).toBeVisible();
     expect(screen.getByText('연결이 관측됨')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: '조사 시작' }));
-    expect(await screen.findByDisplayValue('기존 조사 기록')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: entry === 'Hunt' ? '조사 노트 열기' : '조사 시작' }));
+    expect(await screen.findByDisplayValue('기존 조사 기록', {}, { timeout: 5000 })).toBeVisible();
     expect(screen.getByLabelText('조사 가설')).toHaveValue('연결 경로 확인');
     expect(screen.getByLabelText('공통 조회 조건')).not.toBeVisible();
     const conditions = screen.getByText('검색 조건', { selector: 'summary' });
@@ -291,7 +328,8 @@ describe('App shell', () => {
     const at = new Date().toISOString();
     const fetchMock = mockFetch({
       '/api/assets': { body: [{ id: 1, assetUid: 'server-a', name: '재무 서버', assetType: 'LINUX_SERVER', status: 'ACTIVE' }] },
-      '/api/security/hunt/v2/priority-cases': { body: { status: 'READY', message: '', lastAttemptAt: at, lastSuccessAt: at, cases: [{
+      ['/api/security/hunt/v2/priority-cases' + (entry === 'Hunt' ? '/overview' : '')]: { body: { status: 'READY', message: '', lastAttemptAt: at, lastSuccessAt: at,
+        windowFrom: at, windowUntil: at, recentCount: 1, openP1: 0, activities: [], cases: [{
         id: 'observed-domain', match: { groupKey: 'g1', title: '도메인 지표 관측', detectionKind: 'IOC_OBSERVATION',
           subjectType: 'domain', subject: 'files.example.test', observer: '경계 관측 센서', attribution: 'CONFIRMED', candidateAssets: [],
           assetUid: 'server-a', assetName: '재무 서버', priority: 'P2', confidence: 'MEDIUM', firstSeenAt: at, lastSeenAt: at,
@@ -301,6 +339,7 @@ describe('App shell', () => {
     render(<App bootstrap={{ setupRequired: false, authenticated: true, user: { role: 'VIEWER', username: 'viewer' } }} />);
     fireEvent.click(await screen.findByRole('button', { name: entry }));
     if (entry === 'Incidents') fireEvent.click(screen.getByRole('button', { name: '우선 조사' }));
+    else fireEvent.click(await screen.findByRole('button', { name: /도메인 지표 관측/ }));
     const card = within(await screen.findByRole('article'));
     expect(card.queryByRole('button', { name: '조사 시작' })).toBeNull();
     expect(card.getByText('경계 관측 센서')).toBeVisible();
@@ -473,6 +512,8 @@ function mockFetch(overrides: Record<string, MockResponse> = {}) {
   const responses: Record<string, MockResponse> = {
     '/api/security/incidents?limit=50&offset=0': { body: { items: [], openCount: 0, total: 0, notificationConfigured: false } },
     '/api/security/hunt/v2/priority-cases': { body: { status: 'READY', message: '', lastAttemptAt: null, lastSuccessAt: null, cases: [] } },
+    '/api/security/hunt/v2/priority-cases/overview': { body: { status: 'WAITING', message: '', lastAttemptAt: null, lastSuccessAt: null,
+      windowFrom: '2026-11-29T09:00:00Z', windowUntil: '2026-11-30T09:00:00Z', recentCount: 0, openP1: 0, cases: [], activities: [], coverage: [] } },
     '/api/security/hunt/v2/fields': { body: [] },
     '/api/security/hunt/v2/scenarios': { body: [] },
     '/api/security/hunt/v2/resources/saved-search': { body: [] },

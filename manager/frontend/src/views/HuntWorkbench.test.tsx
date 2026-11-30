@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HuntWorkbench } from "./HuntWorkbench";
+import { HuntAnalysisTools } from "./HuntAnalysisTools";
 import type { Role } from "../lib/types";
 import {
   huntApi,
@@ -116,7 +116,7 @@ function setup(
     items: [],
     hasMore: false,
   });
-  render(<HuntWorkbench assets={[]} role={role} onLegacy={vi.fn()} />);
+  render(<HuntAnalysisTools assets={[]} role={role} onLegacy={vi.fn()} />);
 }
 afterEach(() => {
   vi.clearAllMocks();
@@ -131,7 +131,7 @@ describe("hunting workspace", () => {
     fireEvent.click(toggle);
     const explore = screen.getByRole("button", { name: "탐색 열기" });
     fireEvent.click(explore);
-    expect(screen.getByRole("button", { name: "탐색" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "수동 검색" })).toHaveFocus();
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByRole("region", { name: "공통 조회 조건" })).toBeVisible();
     expect(huntApi.query).not.toHaveBeenCalled();
@@ -140,7 +140,7 @@ describe("hunting workspace", () => {
 
   it("describes the selected operator and changes the value format help with it", async () => {
     setup();
-    fireEvent.click(screen.getByRole("button", { name: "탐색" }));
+    fireEvent.click(screen.getByRole("button", { name: "수동 검색" }));
     await within(screen.getByLabelText("조건 필드")).findByRole("option", { name: "이벤트 유형" });
     const value = screen.getByLabelText("조건 값");
     expect(value).toHaveAccessibleDescription(/192\.0\.2\.10/);
@@ -163,7 +163,7 @@ describe("hunting workspace", () => {
       asOf: "",
     });
     setup([], [], "VIEWER");
-    fireEvent.click(screen.getByRole("button", { name: "탐색" }));
+    fireEvent.click(screen.getByRole("button", { name: "수동 검색" }));
     expect(screen.getByLabelText("헌팅 검색어")).toBeDisabled();
     expect(
       screen.getByText(/조회 사용자는 필드 조건으로 검색하세요/),
@@ -208,7 +208,7 @@ describe("hunting workspace", () => {
       },
     };
     setup([], [item]);
-    fireEvent.click(screen.getByRole("button", { name: "탐색" }));
+    fireEvent.click(screen.getByRole("button", { name: "수동 검색" }));
     const search = screen.getByLabelText("헌팅 검색어");
     fireEvent.change(search, { target: { value: "작성 중인 공개 검색" } });
     fireEvent.click(await screen.findByRole("button", { name: /^가려진 검색/ }));
@@ -258,7 +258,7 @@ describe("hunting workspace", () => {
       urls.push(this.getAttribute("href"));
     });
     setup([item]);
-    fireEvent.click(screen.getByRole("button", { name: "조사" }));
+    fireEvent.click(screen.getByRole("button", { name: "조사 노트" }));
     fireEvent.click(
       await screen.findByRole("button", { name: /^내보낼 조사/ }),
     );
@@ -305,7 +305,7 @@ describe("hunting workspace", () => {
       .spyOn(HTMLAnchorElement.prototype, "click")
       .mockImplementation(() => {});
     setup([item]);
-    fireEvent.click(screen.getByRole("button", { name: "조사" }));
+    fireEvent.click(screen.getByRole("button", { name: "조사 노트" }));
     fireEvent.click(await screen.findByRole("button", { name: /^한도 조사/ }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "조사 저장" })).toBeEnabled(),
@@ -349,7 +349,7 @@ describe("hunting workspace", () => {
       vi.mocked(huntApi.save).mockResolvedValue(revoked);
       vi.mocked(huntApi.assignCase).mockResolvedValue(revoked);
       setup([item, other], [], "ADMIN");
-      fireEvent.click(screen.getByRole("button", { name: "조사" }));
+      fireEvent.click(screen.getByRole("button", { name: "조사 노트" }));
       fireEvent.click(
         await screen.findByRole("button", { name: /^공유 변경 조사/ }),
       );
@@ -418,7 +418,7 @@ describe("hunting workspace", () => {
     vi.mocked(huntApi.evidence).mockResolvedValue([]);
     vi.mocked(huntApi.audit).mockResolvedValue([]);
     setup([first, second]);
-    fireEvent.click(screen.getByRole("button", { name: "조사" }));
+    fireEvent.click(screen.getByRole("button", { name: "조사 노트" }));
     fireEvent.click(await screen.findByRole("button", { name: /^첫 조사/ }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "조사 저장" })).toBeEnabled(),
@@ -492,7 +492,7 @@ describe("hunting workspace", () => {
     }));
     vi.mocked(huntApi.save).mockResolvedValue(saved);
     setup([], [saved]);
-    fireEvent.click(screen.getByRole("button", { name: "탐색" }));
+    fireEvent.click(screen.getByRole("button", { name: "수동 검색" }));
     fireEvent.click(await screen.findByRole("button", { name: /복합 범위/ }));
     await waitFor(() => expect(huntApi.query).toHaveBeenCalledWith(spec));
     expect(screen.getByLabelText("그룹 루트 결합")).toHaveValue("or");
@@ -564,7 +564,7 @@ describe("hunting workspace", () => {
       asOf: "",
     });
     setup();
-    fireEvent.click(screen.getByRole("button", { name: "탐색" }));
+    fireEvent.click(screen.getByRole("button", { name: "수동 검색" }));
     fireEvent.click(screen.getByRole("button", { name: "30일" }));
     fireEvent.click(screen.getByRole("button", { name: "조회 실행" }));
     await waitFor(() => expect(huntApi.query).toHaveBeenCalled());
@@ -573,7 +573,7 @@ describe("hunting workspace", () => {
   });
   it("rejects non-scope scenario conditions without sending a weakened query", async () => {
     setup();
-    fireEvent.click(screen.getByRole("button", { name: "탐색" }));
+    fireEvent.click(screen.getByRole("button", { name: "수동 검색" }));
     await screen.findAllByRole("option", { name: "이벤트 유형" });
     fireEvent.change(screen.getByLabelText("조건 필드"), {
       target: { value: "event_type" },
@@ -614,7 +614,7 @@ describe("hunting workspace", () => {
     );
     vi.mocked(huntApi.audit).mockResolvedValue([]);
     setup([a, b]);
-    fireEvent.click(screen.getByRole("button", { name: "조사" }));
+    fireEvent.click(screen.getByRole("button", { name: "조사 노트" }));
     fireEvent.click(await screen.findByRole("button", { name: /^조사 A / }));
     fireEvent.click(screen.getByRole("button", { name: /^조사 B / }));
     expect(await screen.findByText(/^event-b ·/)).toBeInTheDocument();
@@ -709,7 +709,7 @@ describe("hunting workspace", () => {
       vi.mocked(huntApi.caseWorkflow).mockImplementation(async () =>
         caseAccess(pinned ? previousVersion + 1 : 1),
       );
-      fireEvent.click(screen.getByRole("button", { name: "조사" }));
+      fireEvent.click(screen.getByRole("button", { name: "조사 노트" }));
       fireEvent.click(
         await screen.findByRole("button", { name: /^인증 조사/ }),
       );
@@ -717,7 +717,7 @@ describe("hunting workspace", () => {
       fireEvent.change(screen.getByLabelText("조사 메모"), {
         target: { value: "저장하지 않은 분석 초안" },
       });
-      fireEvent.click(screen.getByRole("button", { name: "탐색" }));
+      fireEvent.click(screen.getByRole("button", { name: "수동 검색" }));
       fireEvent.click(screen.getByRole("button", { name: "조회 실행" }));
       fireEvent.click(
         await screen.findByRole("button", {
@@ -729,7 +729,7 @@ describe("hunting workspace", () => {
       });
       fireEvent.click(screen.getByRole("button", { name: "증거 고정" }));
       await waitFor(() => expect(huntApi.evidence).toHaveBeenCalledTimes(2));
-      fireEvent.click(screen.getByRole("button", { name: "조사" }));
+      fireEvent.click(screen.getByRole("button", { name: "조사 노트" }));
       expect(await screen.findByText("고정 증거 · 1")).toBeInTheDocument();
       expect(screen.getByLabelText("조사 메모")).toHaveValue(
         "저장하지 않은 분석 초안",
@@ -785,7 +785,7 @@ describe("hunting workspace", () => {
     };
     vi.mocked(huntApi.query).mockResolvedValue(result);
     setup();
-    fireEvent.click(screen.getByRole("button", { name: "탐색" }));
+    fireEvent.click(screen.getByRole("button", { name: "수동 검색" }));
     await screen.findAllByRole("option", { name: "출발지 IP" });
     fireEvent.change(screen.getByLabelText("조건 값"), {
       target: { value: "10.0.0.9" },
@@ -830,7 +830,7 @@ describe("hunting workspace", () => {
       }),
     );
     setup();
-    fireEvent.click(screen.getByRole("button", { name: /^조사$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^조사 노트$/ }));
     fireEvent.change(screen.getByLabelText("조사 제목"), {
       target: { value: "신규 접속 조사" },
     });

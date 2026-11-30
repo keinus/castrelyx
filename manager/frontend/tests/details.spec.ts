@@ -77,7 +77,8 @@ test('Hunt sends the selected asset to the server before applying its result lim
   await mockApi(page);
   await page.goto('/');
   await page.getByRole('button', { name: 'Hunt', exact: true }).click();
-  await expect(page.getByRole('button', { name: '우선 조사', exact: true })).toHaveAttribute('aria-current', 'page');
+  await expect(page.getByRole('button', { name: '자동 헌팅 결과', exact: true })).toHaveAttribute('aria-current', 'page');
+  await page.getByRole('button', { name: '분석 도구', exact: true }).click();
   await page.getByRole('button', { name: '기존 분석' }).click();
   await page.getByRole('button', { name: '전체 기간 원문 검색' }).click();
   await expect(page.getByText('SSH login failed for alice')).toBeVisible();
