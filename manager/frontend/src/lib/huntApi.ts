@@ -381,7 +381,7 @@ export type PriorityCase = {
       kind: string;
       at: string;
       summary: string;
-      relation?: "DIRECT" | "DERIVED" | "CONTEXT" | null;
+      relation?: "DIRECT" | "DERIVED" | "CONTEXT" | "COUNTEREVIDENCE" | null;
       originId?: string | null;
     }[];
   };

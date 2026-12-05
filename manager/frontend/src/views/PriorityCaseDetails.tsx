@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { huntApi, huntAccessDenied, type HuntFollowUp, type HuntResource, type PriorityCase } from '../lib/huntApi';
 import type { Asset } from '../lib/types';
+import { describeHuntAlert } from '../lib/huntAlertText';
 import { HuntHelp } from './HuntHelp';
 
 type Match = PriorityCase['match'];
@@ -24,22 +25,7 @@ export const followUpLabels: Record<HuntFollowUp['status'], string> = {
   TRACKING: '후속 관측 중', NO_ADDITIONAL_EVIDENCE: '추가 근거 없음', INSUFFICIENT_DATA: '필수 자료 부족',
   CORROBORATED: '추가 근거 확인', EXPLAINED: '정상 활동으로 설명됨',
 };
-export function caseReason(match: Match) {
-  const periodic = !match.detectionKind || match.detectionKind === 'IP_PERIODIC';
-  if (periodic && match.priority === 'P1' && match.assetUid) {
-    const agent = match.reasons.find(reason => reason.includes('Agent'));
-    if (agent) return agent;
-  }
-  if (periodic) return match.reasons.find(reason => /간격|반복|주기/.test(reason)) ?? match.reasons[0];
-  let verdict: RegExp | undefined;
-  if (match.detectionKind === 'ACCOUNT_SEQUENCE' && match.priority !== 'P3')
-    verdict = match.priority === 'P1' ? /외부.*(통신|연결)/ : /로그인.*성공|성공.*로그인|로그인했습니다/;
-  if (match.detectionKind === 'FIREWALL_ACCESS' && match.priority === 'P2') verdict = /인증된 센서|인증 성공/;
-  if (match.detectionKind === 'NEW_DESTINATION_PERIODIC' && match.priority === 'P2') verdict = /경고/;
-  return (verdict && match.reasons.find(reason => verdict.test(reason))) || match.reasons[0];
-}
-const subjectLabels: Record<string, string> = { ip: 'IP 주소', domain: '도메인', sha256: 'SHA-256', account: '계정' };
-const relationLabels = { DIRECT: '직접 근거', DERIVED: '파생 기록', CONTEXT: '참고 기록' };
+const relationLabels = { DIRECT: '직접 근거', DERIVED: '파생 기록', CONTEXT: '참고 기록', COUNTEREVIDENCE: '기존 판정을 정정한 근거' };
 
 function AssetReference({ uid, name, assets, onOpen }: {
   uid: string; name?: string | null; assets?: CaseAssets; onOpen?: (uid: string) => void;
@@ -55,31 +41,31 @@ function AssetReference({ uid, name, assets, onOpen }: {
 }
 
 export function CaseFacts({ match, assets, onOpenAsset }: { match: Match; assets?: CaseAssets; onOpenAsset?: (uid: string) => void }) {
-  const kind = match.detectionKind || 'IP_PERIODIC';
-  const newDestination = kind === 'NEW_DESTINATION_PERIODIC';
-  const periodic = kind === 'IP_PERIODIC' || newDestination;
-  const account = kind === 'ACCOUNT_SEQUENCE';
-  const firewall = kind === 'FIREWALL_ACCESS';
+  const alert = describeHuntAlert(match);
+  const threshold = match.detectionKind === 'FIREWALL_ACCESS'
+    ? match.evidence.filter(event => event.kind === 'firewall.threshold' && Number.isFinite(Date.parse(event.at)))
+      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0]
+    : null;
   const attribution = match.attribution ?? 'UNKNOWN';
   const confirmed = attribution === 'CONFIRMED' && Boolean(match.assetUid);
   const legacyUid = !match.detectionKind && !match.attribution ? match.assetUid : null;
   const candidates = Array.from(new Set(match.candidateAssets ?? []));
   const count = match.flowCount.toLocaleString('ko-KR');
-  const destination = match.destinationIp || match.subject || '미확인';
-  const source = match.sourceIp || '미확인';
-  const linkedWarning = newDestination && match.evidence.some(event =>
-    event.relation === 'DERIVED' && (event.kind === 'zeek.notice' || event.kind === 'zeek.weird'));
+  const unit = match.detectionKind === 'FIREWALL_ACCESS' ? '차단 기록'
+    : match.detectionKind === 'ACCOUNT_SEQUENCE' ? '계정 활동' : match.detectionKind === 'IOC_OBSERVATION' ? '지표 일치 기록' : '연결 기록';
   return <>
-    {periodic
-      ? <p className="priority-summary">{newDestination
-          ? <>라우터가 출발지 {source}에서 신규 외부 목적지 {destination}로 향한 주기적 연결 {count}건을 관측했습니다.{linkedWarning && ' 이 중 한 연결에서 경고도 확인했습니다.'}</>
-          : <>목적지 {destination}는 관측 당시의 위협 지표와 일치했습니다. 출발지 {source}에서 이 주소로 향한 연결 {count}건을 관측했습니다.</>}</p>
-      : <div className="priority-subject">
-          {firewall ? <div><span>접근 경로</span> <strong>{source} → {destination}</strong></div>
-            : <div><span>{subjectLabels[(match.subjectType ?? '').toLowerCase()] || (account ? '계정' : '관측 지표')}</span> <strong>{match.subject || '미확인'}</strong></div>}
-          <span>{firewall ? '차단 기록' : account ? '관측 이벤트' : '지표 관측'} {count}건</span>
-        </div>}
+    <dl className="priority-facts hunt-alert-facts">
+      <div><dt>누가</dt><dd>{alert.actor}</dd></div>
+      <div><dt>언제 · 관측 시각</dt><dd><RecordedTime value={match.firstSeenAt} />
+        {match.lastSeenAt !== match.firstSeenAt && <> ~ <RecordedTime value={match.lastSeenAt} /></>}
+        {threshold && <small>10번째 포트 차단 <RecordedTime value={threshold.at} /></small>}</dd></div>
+      <div><dt>어디서 · 대상</dt><dd>{alert.location}</dd></div>
+      <div><dt>탐지 센서</dt><dd>{alert.sensors}</dd></div>
+      <div className="hunt-alert-explanation"><dt>무엇을 어떻게 했나</dt><dd>{alert.action}</dd></div>
+      <div className="hunt-alert-explanation"><dt>왜 탐지했나</dt><dd>{alert.reason}</dd></div>
+    </dl>
     <dl className="priority-facts">
+      <div><dt>관측 건수</dt><dd>{unit} {count}건</dd></div>
       <div><dt className="hw-label-with-help">
         영향 조사 대상
         <HuntHelp label="영향 조사 대상">실제로 활동했을 가능성이 있어 확인할 자산입니다. 후보로 표시되면 관측 기록의 매핑 근거부터 확인하세요.</HuntHelp>
@@ -92,12 +78,6 @@ export function CaseFacts({ match, assets, onOpenAsset }: { match: Match; assets
               <AssetReference uid={uid} assets={assets} onOpen={onOpenAsset} />
             </li>)}</ul>}</>}
       </dd></div>
-      <div><dt className="hw-label-with-help">
-        {periodic ? '관측 장비' : '관측 수집원'}
-        <HuntHelp label={periodic ? '관측 장비' : '관측 수집원'}>로그를 기록한 장비나 수집원입니다. 실제 활동이 발생한 자산은 영향 조사 대상에서 확인하세요.</HuntHelp>
-      </dt><dd>{match.observer || '미확인'}</dd></div>
-      <div><dt>최초 관측</dt><dd><RecordedTime value={match.firstSeenAt} /></dd></div>
-      <div><dt>최근 관측</dt><dd><RecordedTime value={match.lastSeenAt} /></dd></div>
     </dl>
   </>;
 }

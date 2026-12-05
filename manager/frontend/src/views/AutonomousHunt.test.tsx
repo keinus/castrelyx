@@ -26,7 +26,7 @@ const account = {
     subjectType: 'account', subject: 'svc-report', assetName: '회계 서버', assetUid: 'finance-01',
     confidence: 'MEDIUM', reasons: ['같은 계정의 인증 실패를 관측했습니다.', '다섯 번의 실패 뒤 같은 계정이 로그인했습니다.'],
     gaps: ['프로세스 수집 시각 누락'], evidence: [{ id: 'auth-event', originId: 'audit:77', source: 'agent-finance', at,
-      kind: 'login', relation: 'DIRECT', summary: '인증 성공 원본 기록' }] },
+      kind: 'auth.login.success', relation: 'DIRECT', summary: '인증 성공 원본 기록' }] },
   followUp, followUpHistory: [{ ...followUp, status: 'TRACKING', checkedAt: scannedFrom, message: '후속 통신을 기다리는 중입니다.',
     priority: 'P2', gaps: ['당시 세션 식별자가 없었습니다.'], evidence: [{ id: 'first', source: 'agent-finance', kind: 'login', at: scannedFrom,
       relation: 'DIRECT', originId: 'source-audit:70' }] }],
@@ -72,7 +72,8 @@ describe('automatic Hunt results', () => {
     render(<SecurityHuntView />);
     const open = await screen.findByRole('button', { name: /관리자 계정 로그인/ });
     expect(open).toHaveTextContent('회계 서버');
-    expect(open).toHaveTextContent('다섯 번의 실패 뒤 같은 계정이 로그인했습니다.');
+    expect(open).toHaveTextContent('svc-report');
+    expect(open).toHaveTextContent('첫 실패 후 30분 안에 로그인이 성공했습니다.');
     expect(screen.queryByText('방화벽 다중 포트 차단')).toBeNull();
     fireEvent.click(open);
     expect(screen.getByText('인증 성공 원본 기록')).toBeVisible();
@@ -111,15 +112,21 @@ describe('automatic Hunt results', () => {
   });
 
   it('shows the evidence that promoted a firewall or new destination observation to a P2 on the result row', async () => {
-    const blocked = { ...activity, match: { ...activity.match, priority: 'P2', reasons: [
+    const blocked = { ...activity, match: { ...activity.match, priority: 'P2', evidence: [
+      { id: 'p', source: 'edge-router', kind: 'zeek.conn', at, relation: 'DIRECT', summary: '인증된 SECURITY_ROUTER · 같은 포트 접근 관측' },
+      { id: 't2', source: 'firewall', kind: 'firewall.threshold', at, relation: 'DERIVED', summary: '후속 구간' },
+      { id: 't1', source: 'firewall', kind: 'firewall.threshold', at: scannedFrom, relation: 'DERIVED', summary: '최초 구간' },
+    ], reasons: [
       '차단 기록의 포트 10개를 묶었습니다.', '인증된 센서 edge-router 한 곳에서 다중 포트 관측을 확인했습니다.',
     ] } };
     const destination = { ...account, id: 'new-ip', match: { ...account.match, detectionKind: 'NEW_DESTINATION_PERIODIC',
-      title: '새 목적지 경고', reasons: ['7일 동안 통신했던 목적지와 비교했습니다.', '반복 통신 중 한 연결의 UID가 같은 센서의 Router 경고와 일치했습니다.'] } };
+      title: '새 목적지 경고', evidence: [{ id: 'z', source: 'router', kind: 'zeek.notice', relation: 'DERIVED', at, summary: 'Router 경고' }], reasons: ['7일 동안 통신했던 목적지와 비교했습니다.', '반복 통신 중 한 연결의 UID가 같은 센서의 Router 경고와 일치했습니다.'] } };
     serveOverview(new Response(JSON.stringify({ ...overview, recentCount: 2, cases: [blocked, destination] })));
     render(<SecurityHuntView />);
-    expect(await screen.findByRole('button', { name: /방화벽 다중 포트 차단/ })).toHaveTextContent('인증된 센서 edge-router');
-    expect(screen.getByRole('button', { name: /새 목적지 경고/ })).toHaveTextContent('Router 경고와 일치했습니다.');
+    expect(await screen.findByRole('button', { name: /방화벽 다중 포트 차단/ })).toHaveTextContent('센서 edge-router에서도 같은 포트 10개 이상');
+    expect(screen.getByRole('button', { name: /새 목적지 경고/ })).toHaveTextContent('그중 한 연결에서 센서 경고');
+    fireEvent.click(screen.getByRole('button', { name: /방화벽 다중 포트 차단/ }));
+    expect(screen.getByText('10번째 포트 차단').querySelector('time')).toHaveAttribute('datetime', scannedFrom);
   });
 
   it('refreshes the same results in place without resetting the selected evidence', async () => {

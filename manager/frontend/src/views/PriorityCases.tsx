@@ -3,7 +3,7 @@ import { RefreshCw } from 'lucide-react';
 import { huntApi, type HuntResource, type PriorityCase } from '../lib/huntApi';
 import { usePriorityHunt } from '../lib/usePriorityHunt';
 import type { Role } from '../lib/types';
-import { CaseFacts, caseReason, detectorLabels, EvidenceTimeline, OpenInvestigationButton, RecordedTime, type CaseAssets } from './PriorityCaseDetails';
+import { CaseFacts, detectorLabels, EvidenceTimeline, OpenInvestigationButton, RecordedTime, type CaseAssets } from './PriorityCaseDetails';
 import { HuntHelp } from './HuntHelp';
 import './priority-cases.css';
 
@@ -117,7 +117,6 @@ function CaseCard({ item: { id, match, changedAt, changeReason }, assets, onOpen
       heading.current?.focus();
     }
   }, [target]);
-  const primaryReason = caseReason(match);
   const direct = match.evidence.filter(event => event.relation === 'DIRECT').length;
   const derived = match.evidence.filter(event => event.relation === 'DERIVED').length;
   const contextual = match.evidence.filter(event => event.relation === 'CONTEXT').length;
@@ -142,7 +141,6 @@ function CaseCard({ item: { id, match, changedAt, changeReason }, assets, onOpen
     </header>
     <CaseFacts match={match} assets={assets} onOpenAsset={onOpenAsset} />
     <dl className="priority-assessment">
-      {primaryReason && <div><dt>관측 당시 근거</dt><dd>{primaryReason}</dd></div>}
       {(direct + derived + contextual > 0) && <div><dt>기록 구분</dt><dd>{[
         direct > 0 && `직접 기록 ${direct}건`, derived > 0 && `파생 기록 ${derived}건`, contextual > 0 && `참고 기록 ${contextual}건`,
       ].filter(Boolean).join(' · ')}</dd></div>}
@@ -153,8 +151,8 @@ function CaseCard({ item: { id, match, changedAt, changeReason }, assets, onOpen
       <summary>근거와 타임라인 {related.length > 0 && <small>· 연관 후보 {related.length}건</small>}</summary>
       <p className="priority-case-id">사례 ID <code>{id}</code></p>
       {changeReason === '최초 탐지' && <p>최초 탐지 · <RecordedTime value={changedAt} /></p>}
-      {match.reasons.length > 1 && <><h5>추가 조사 근거</h5>
-        <ul>{match.reasons.filter(reason => reason !== primaryReason).map(reason => <li key={reason}>{reason}</li>)}</ul></>}
+      {match.reasons.length > 0 && <><h5>추가 조사 근거</h5>
+        <ul>{match.reasons.map(reason => <li key={reason}>{reason}</li>)}</ul></>}
       <EvidenceTimeline evidence={match.evidence} />
       {match.gaps.length > 1 && <><h5>추가 확인 사항</h5>
         <ul>{match.gaps.slice(1).map(gap => <li key={gap}>{gap}</li>)}</ul></>}

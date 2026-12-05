@@ -248,6 +248,7 @@ export function HuntAnalysisTools({
       });
   const fieldLabel = (name: string) =>
     fields.find((item) => item.name === name)?.label ?? name;
+  const resultScenario = scenarios.find(item => item.id === result?.scenario?.id);
   const loadResources = useCallback(async () => {
     const results = await Promise.allSettled([
       huntApi.fields(),
@@ -1131,10 +1132,7 @@ export function HuntAnalysisTools({
               <div className="panel-heading">
                 <h3>
                   {result.scenario.id} ·{" "}
-                  {
-                    scenarios.find((item) => item.id === result.scenario?.id)
-                      ?.title
-                  }
+                  {resultScenario?.title}
                 </h3>
                 <span className="hw-label-with-help">
                   <span className={`hw-tag ${result.scenario.readiness === "READY" ? "hw-ready" : ""}`}>
@@ -1146,6 +1144,7 @@ export function HuntAnalysisTools({
                 </span>
               </div>
               <div className="hw-result-body">
+                {resultScenario && <p>{resultScenario.hypothesis}</p>}
                 {!!result.scenario.missingFields.length && (
                   <p>
                     필요 필드:{" "}
@@ -1168,8 +1167,9 @@ export function HuntAnalysisTools({
                       <div className="hw-finding" key={index}>
                         {Object.entries(finding).map(([key, val]) => (
                           <span key={key}>
-                            <small>{fieldLabel(key)}</small>
-                            {text(val)}
+                            <small>{({ first_seen: "최초 관측", last_seen: "마지막 관측", hits: "탐지 기준에 해당한 값",
+                              period: "통신 간격 중앙값(초)", variation: "통신 간격 변동계수" } as Record<string, string>)[key] ?? fieldLabel(key)}</small>
+                            {key === "first_seen" || key === "last_seen" ? date(val) : text(val)}
                           </span>
                         ))}
                         {role !== "VIEWER" && job && (

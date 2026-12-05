@@ -65,6 +65,30 @@ public final class PriorityHunt {
       this(id, source, kind, at, summary, null, null);
     }
   }
+  // Stored cases and incidents also pass through this translation when read.
+  static String alertTitle(String title) {
+    if (title == null) return null;
+    return switch (title) {
+      case "방화벽의 다중 포트 차단" -> "포트 스캔 의심 · 방화벽 차단";
+      case "인증된 센서가 확인한 다중 포트 접근" -> "포트 스캔 의심";
+      case "차단 후 같은 연결에서 대상 호스트 인증 성공" -> "포트 스캔 의심 · 이후 로그인 성공";
+      case "같은 계정의 반복 인증 실패" -> "비밀번호 추측 의심 · 로그인 반복 실패";
+      case "반복 인증 실패 후 로그인 성공" -> "비밀번호 추측 의심 · 반복 실패 후 로그인 성공";
+      case "관리자 그룹 변경 후 새 로그인 세션의 외부 통신" -> "관리자 그룹에 추가된 계정의 외부 통신";
+      case "root sudo 실행 후 외부 프로세스 통신" -> "관리자 권한 사용 후 외부 통신";
+      case "위협 지표 도메인 관측" -> "위협 목록에 등록된 도메인 발견";
+      case "위협 지표 SHA-256 관측" -> "위협 목록과 일치하는 파일 발견";
+      case "위협 지표 IP 연결 관측" -> "위협 목록에 등록된 IP로 연결";
+      case "위협 지표 IP로 주기적인 외부 연결" -> "위협 목록의 IP로 주기적 통신";
+      case "처음 관측한 목적지로 주기적 통신" -> "새 외부 IP로 주기적 통신";
+      case "처음 관측한 목적지로 주기적 통신 및 Router 경고" -> "새 외부 IP로 주기적 통신 · 연결 경고";
+      case "기존 방문 목적지의 주기적 통신" -> "이전에도 접속한 외부 IP로 주기적 통신";
+      case "이전 방문이 확인된 목적지로 주기적 통신" -> "이전에도 접속한 외부 IP로 주기적 통신";
+      case "자산 귀속 재확인이 필요한 조사 후보" -> "활동이 발생한 자산 재확인 필요";
+      default -> title;
+    };
+  }
+
   public record Match(String groupKey, String title, String assetUid, String assetName,
                       String sourceIp, String destinationIp, String observer, String priority,
                       String confidence, Instant firstSeenAt, Instant lastSeenAt, int flowCount,
@@ -72,6 +96,7 @@ public final class PriorityHunt {
                       @JsonIgnore List<String> flowIds, String detectionKind, String subjectType,
                       String subject, String attribution, List<String> candidateAssets) {
     public Match {
+      title = alertTitle(title);
       reasons = List.copyOf(reasons);
       gaps = List.copyOf(gaps);
       evidence = List.copyOf(evidence);

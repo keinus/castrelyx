@@ -123,7 +123,7 @@ function HuntAnalysis({ assets }: { assets: Asset[] }) {
       </div>
       {page?.items.length ? <div className="hunt-log-list">{page.items.map(log => <button type="button" className="hunt-log-row" key={log.id} aria-pressed={selected?.id === log.id} onClick={event => { triggerRef.current = event.currentTarget; setSelected(log); setFinding(null); }}>
         <span className="hunt-log-verdict"><AssessmentBadge assessment={log.assessment} /><small>{date(log.observedAt)}</small><small>{log.assetUid} · 원천 {log.event.severity ?? '미제공'}</small></span>
-        <span className="hunt-log-meaning"><strong>{log.assessment.title}</strong><span>{log.interpretation.explanation}</span><small>{flow(log)}{log.relatedCount ? ` · 연결 관련 ${log.relatedCount}건` : ''}</small></span>
+        <span className="hunt-log-meaning"><strong>{log.assessment.title}</strong><span>{log.assessment.explanation}</span><small>{flow(log)}{log.relatedCount ? ` · 연결 관련 ${log.relatedCount}건` : ''}</small></span>
         <span className="hunt-log-source"><code>{log.eventType}</code><small>{log.event.sourceType === 'SECURITY_ROUTER' ? 'Security Router' : 'Agent'} · {log.event.sourceName ?? log.event.sourceId}</small><span>근거 보기 →</span></span>
       </button>)}</div> : <p className="cc-help">{busy ? '분석 중입니다.' : error ? '조회 오류를 확인해 주세요.' : '조건에 맞는 로그가 없습니다.'}</p>}
       <div className="hunt-pagination"><span>{page ? `${page.total.toLocaleString()}건 중 ${page.total ? offset + 1 : 0}–${offset + page.items.length} 표시` : '—'}</span>

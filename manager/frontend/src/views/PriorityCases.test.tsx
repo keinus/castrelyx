@@ -26,15 +26,15 @@ describe('priority case scope and freshness', () => {
     } }] });
     render(<PriorityCases role="VIEWER" />);
     const card = within(await screen.findByRole('article'));
-    expect(card.getByText(/라우터가 출발지/)).toHaveTextContent('연결 20건');
-    expect(card.queryByText(/한 연결에서 경고/)).toBeNull();
+    expect(card.getByText('연결 기록 20건')).toBeVisible();
+    expect(card.queryByText(/한 연결에서 센서 경고/)).toBeNull();
   });
 
   it.each([
-    ['ACCOUNT_SEQUENCE', 'account', 'example\\analyst', '계정', '관측 이벤트 8건'],
-    ['IOC_OBSERVATION', 'sha256', 'a'.repeat(64), 'SHA-256', '지표 관측 8건'],
-    ['IOC_OBSERVATION', 'domain', 'host.example.test', '도메인', '지표 관측 8건'],
-    ['IOC_OBSERVATION', 'ip', '203.0.113.8', 'IP 주소', '지표 관측 8건'],
+    ['ACCOUNT_SEQUENCE', 'account', 'example\\analyst', '누가', '계정 활동 8건'],
+    ['IOC_OBSERVATION', 'sha256', 'a'.repeat(64), '무엇을 어떻게 했나', '지표 일치 기록 8건'],
+    ['IOC_OBSERVATION', 'domain', 'host.example.test', '어디서 · 대상', '지표 일치 기록 8건'],
+    ['IOC_OBSERVATION', 'ip', '203.0.113.8', '어디서 · 대상', '지표 일치 기록 8건'],
   ] as const)('uses the actual subject and observation unit for %s / %s', async (detectionKind, subjectType, subject, label, count) => {
     vi.spyOn(huntApi, 'priorityCases').mockResolvedValue({ ...ready, cases: [{ id: 'one', match: {
       ...ready.cases[0].match, detectionKind, subjectType, subject, flowCount: 8,
@@ -42,7 +42,7 @@ describe('priority case scope and freshness', () => {
     } }] });
     render(<PriorityCases role="VIEWER" />);
     const card = within(await screen.findByRole('article'));
-    expect(card.getByText(subject, { exact: true })).toBeVisible();
+    expect(card.getByText(subject, { exact: subjectType !== 'sha256' })).toBeVisible();
     expect(card.getByText(label, { exact: true })).toBeVisible();
     expect(card.getByText(count, { exact: true })).toBeVisible();
     expect(card.queryByText(/목적지 .*관측 당시의 위협 지표/)).toBeNull();
@@ -62,10 +62,11 @@ describe('priority case scope and freshness', () => {
     const card = within(await screen.findByRole('article'));
     expect(card.getByText('우선순위 P2')).toBeVisible();
     expect(card.getByText('신규 외부 목적지 주기 통신')).toBeVisible();
-    const summary = card.getByText(/출발지 10\.0\.0\.4.*203\.0\.113\.8/);
-    expect(summary).toHaveTextContent(/연결 24건/);
-    expect(summary).toHaveTextContent(/한 연결에서 경고/);
-    expect(card.getByText('관측 장비')).toBeVisible();
+    expect(card.getByText('10.0.0.4')).toBeVisible();
+    expect(card.getByText('203.0.113.8')).toBeVisible();
+    expect(card.getByText('연결 기록 24건')).toBeVisible();
+    expect(card.getByText(/한 연결에서 센서 경고/)).toBeVisible();
+    expect(card.getByText('탐지 센서')).toBeVisible();
     expect(card.queryByText(/위협 지표|지표 관측/)).toBeNull();
     fireEvent.click(card.getByText('근거와 타임라인'));
     const source = within(card.getByRole('group', { name: '같은 원본의 기록 2건' }));
@@ -147,12 +148,12 @@ describe('priority case scope and freshness', () => {
     const agent = '관측 시점에 자산에 연결된 Agent가 동일한 출발지·목적지 IP, 양쪽 포트, 프로토콜을 5초 이내에 기록했습니다.';
     const endpoint = priority === 'P1';
     vi.spyOn(huntApi, 'priorityCases').mockResolvedValue({ ...ready, cases: [{ id: 'one', match: {
-      ...ready.cases[0].match, priority, assetUid: endpoint ? 'host-a' : null, confidence: endpoint ? 'HIGH' : 'MEDIUM',
+      ...ready.cases[0].match, priority, attribution: endpoint ? 'CONFIRMED' : 'UNKNOWN', assetUid: endpoint ? 'host-a' : null, confidence: endpoint ? 'HIGH' : 'MEDIUM',
       reasons: endpoint ? [indicator, periodic, retrospective, agent] : [indicator, periodic, retrospective],
-      evidence: endpoint ? [{ id: 'a1', at, source: 'endpoint1', kind: 'process.network', summary: '프로세스 통신' }] : [],
+      evidence: endpoint ? [{ id: 'a1', at, source: 'endpoint1', kind: 'process.network', relation: 'DIRECT', summary: '프로세스 통신' }] : [],
     } }] });
     render(<PriorityCases role="VIEWER" />);
-    expect(await screen.findByText(endpoint ? agent : periodic)).toBeVisible();
+    expect(await screen.findByText(endpoint ? /endpoint1의 프로세스 기록/ : /명령·제어 서버와의 통신/)).toBeVisible();
     expect(screen.getByText(indicator)).not.toBeVisible();
     fireEvent.click(screen.getByText('근거와 타임라인'));
     expect(screen.getByText(indicator)).toBeVisible();
@@ -165,8 +166,8 @@ describe('priority case scope and freshness', () => {
       .mockResolvedValueOnce(new Response('{"error":"인증 상태를 확인하세요."}', { status }));
     render(<PriorityCases role="OPERATOR" onOpenInvestigation={vi.fn()} />);
     const title = await screen.findByRole('heading', { name: '첫 번째 호스트 연결' });
-    expect(screen.getByText(/관측 당시의 위협 지표와 일치/)).toBeVisible();
-    expect(screen.getByText('위협 지표에 등록된 목적지')).toBeVisible();
+    expect(screen.getByText(/목적지 IP가 위협 지표와 일치/)).toBeVisible();
+    expect(screen.getByText('위협 지표에 등록된 목적지')).not.toBeVisible();
     expect(screen.getByText('Agent 대조 기록 부족')).toBeVisible();
     const refresh = screen.getByRole('button', { name: '우선 조사 새로고침' });
     fireEvent.click(refresh);

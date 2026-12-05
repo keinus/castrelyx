@@ -82,7 +82,7 @@ public class SecurityIncidentInbox {
         where i.merged_into is null and i.status='OPEN' and i.current_priority='P1'
           and n.status='INBOX' and n.sent_at is not null
         order by n.sent_at desc,i.id desc limit 1
-        """, (row, index) -> new InboxNotification(row.getString("id"), row.getString("title"),
+        """, (row, index) -> new InboxNotification(row.getString("id"), PriorityHunt.alertTitle(row.getString("title")),
             row.getTimestamp("sent_at").toInstant())).stream().findFirst().orElse(null);
     return new Page(items, counts.total(), counts.open(), notifications.configured(), notifications.channel(), latest);
   }
@@ -123,7 +123,7 @@ public class SecurityIncidentInbox {
 
   private static Summary summary(ResultSet row) throws SQLException {
     var sent = row.getTimestamp("sent_at");
-    return new Summary(row.getString("id"), row.getString("case_id"), row.getString("title"), row.getString("current_priority"),
+    return new Summary(row.getString("id"), row.getString("case_id"), PriorityHunt.alertTitle(row.getString("title")), row.getString("current_priority"),
         row.getString("status"), row.getString("asset_uid"), row.getString("asset_name"),
         row.getString("destination_ip"), row.getObject("flow_count", Integer.class), row.getTimestamp("first_seen_at").toInstant(),
         row.getTimestamp("last_seen_at").toInstant(), row.getTimestamp("opened_at").toInstant(),

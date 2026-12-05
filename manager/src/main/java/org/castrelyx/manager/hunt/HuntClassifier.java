@@ -11,7 +11,7 @@ public class HuntClassifier {
   HuntAssessment classify(HuntEvent e) {
     String type = e.type;
     String state = e.value("conn_state", "connectionState");
-    if (type.equals("suricata.alert")) return a("THREAT", "P2", "IDS 탐지 규칙 일치", "Suricata가 탐지 규칙에 일치하는 트래픽을 보고했습니다.",
+    if (type.equals("suricata.alert")) return a("THREAT", "P2", "침입 탐지 규칙과 일치하는 통신", "Suricata 센서에서 통신이 탐지 규칙과 일치했습니다." + (e.value("signature").isBlank() ? "" : " 탐지 규칙은 " + e.value("signature") + "입니다."),
         "HIGH", facts(e, "signature", "signatureId", "alertCategory"),
         List.of("탐지 규칙과 송신·수신 주소를 확인하세요.", "관련 연결과 대상 호스트 로그에서 실제 실행·영향 여부를 교차 확인하세요."),
         "규칙 일치는 침해 확정이 아닙니다. 허용된 점검이나 오탐 가능성이 있습니다.", "ids-alert");
@@ -25,9 +25,16 @@ public class HuntClassifier {
         return a("OPERATIONAL", "P2", "센서 캡처 손실 점검", "센서가 패킷 누락 또는 높은 캡처 손실 징후를 보고했습니다. 분석 가시성이 불완전할 수 있습니다.", "HIGH",
             facts(e, "note", "msg", "peer_descr"), List.of("센서 부하·인터페이스 드롭·미러링 경로를 점검하세요.", "capture_loss와 stats 기록으로 누락 정도를 확인하세요."),
             "실제 네트워크 손실과 센서 캡처 문제를 구분해야 하며, 이 알림 자체는 공격 탐지가 아닙니다.", "sensor-capture-loss");
-      if (Set.of("SSH::Password_Guessing", "Scan::Port_Scan", "Scan::Address_Scan", "Intel::Notice",
-          "Signatures::Sensitive_Signature").contains(note))
-        return a("THREAT", "P2", "Zeek 위협 징후 알림", "Zeek의 보안 탐지 규칙이 조사할 활동을 보고했습니다.", "HIGH",
+      String threat = switch (note) {
+        case "SSH::Password_Guessing" -> "SSH 비밀번호 추측 의심";
+        case "Scan::Port_Scan" -> "포트 스캔 의심";
+        case "Scan::Address_Scan" -> "여러 호스트 탐색 의심";
+        case "Intel::Notice" -> "등록된 위협 지표와 일치";
+        case "Signatures::Sensitive_Signature" -> "주의가 필요한 탐지 서명과 일치";
+        default -> "";
+      };
+      if (!threat.isEmpty())
+        return a("THREAT", "P2", threat, "Zeek 센서의 " + note + " 규칙이 이 활동을 탐지했습니다.", "HIGH",
             facts(e, "note", "msg", "sub"), List.of("발신자가 허용된 점검 장비인지 확인하세요.", "관련 UID의 연결 및 인증 기록을 검토하세요."),
             "관측된 징후이며 공격 성공이나 침해를 확정하지 않습니다.", "zeek-threat-notice");
       if (note.equals("SSL::Invalid_Server_Cert")) return certificate(e);

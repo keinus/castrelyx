@@ -28,6 +28,7 @@ class PriorityHuntFirewallTest {
     seeds.add(event(BLOCK,last.id(),300,"asus",1009,0));
     var observation = matches(seeds,List.of(),600).getFirst();
     assertThat(observation.priority()).isEqualTo("P3");
+    assertThat(observation.title()).isEqualTo("포트 스캔 의심 · 방화벽 차단");
     assertThat(observation.detectionKind()).isEqualTo("FIREWALL_ACCESS");
     assertThat(observation.firstSeenAt()).isEqualTo(START);
     assertThat(observation.flowIds()).doesNotHaveDuplicates();
@@ -45,6 +46,7 @@ class PriorityHuntFirewallTest {
     follow.add(event(PROBE,"last-probe",61,"edge",1009,51810));
     var corroborated = matches(drops(),follow,2200).getFirst();
     assertThat(corroborated.priority()).isEqualTo("P2");
+    assertThat(corroborated.title()).isEqualTo("포트 스캔 의심");
     assertThat(corroborated.assetUid()).isNull();
     assertThat(corroborated.evidence()).anyMatch(e -> e.source().equals("edge"));
     Collections.reverse(follow);
@@ -64,6 +66,7 @@ class PriorityHuntFirewallTest {
     var result = matches(drops(),List.of(host,login,wire),2200).getFirst();
     assertThat(result.groupKey()).isEqualTo(observation.groupKey());
     assertThat(result.priority()).isEqualTo("P2");
+    assertThat(result.title()).isEqualTo("포트 스캔 의심 · 이후 로그인 성공");
     assertThat(result.assetUid()).isEqualTo(BOX);
     assertThat(result.evidence()).extracting(PriorityHunt.Evidence::id).contains("connection","inbound","login");
     var reused = event(CONNECTION,"reused-tuple",61,"edge",1004,58321);

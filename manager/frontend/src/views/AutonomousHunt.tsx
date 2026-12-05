@@ -3,7 +3,8 @@ import { Activity, ArrowUpRight, ChevronDown, Clock3, Database, Radar, RefreshCw
 import { huntApi, type HuntCoverage, type HuntFollowUp, type HuntOverview, type HuntResource,
   type HuntSourceCoverage, type PriorityCase } from '../lib/huntApi';
 import { usePriorityHunt } from '../lib/usePriorityHunt';
-import { CaseFacts, caseReason, detectorLabels, EvidenceTimeline, followUpLabels, OpenInvestigationButton,
+import { describeHuntAlert } from '../lib/huntAlertText';
+import { CaseFacts, detectorLabels, EvidenceTimeline, followUpLabels, OpenInvestigationButton,
   RecordedTime, type CaseAssets } from './PriorityCaseDetails';
 import './priority-cases.css';
 
@@ -148,13 +149,13 @@ function AutomaticCase({ item, activity, selected, controlId, related, onRelated
     match.attribution === 'CANDIDATE' ? '후보 자산 ' + (match.candidateAssets?.join(', ') || '미상') : '자산 미식별';
   const asset = match.assetUid && (!match.attribution || match.attribution === 'CONFIRMED')
     ? match.assetName || assets?.find(value => value.assetUid === match.assetUid)?.name || match.assetUid : candidate;
-  const reason = caseReason(match);
+  const alert = describeHuntAlert(match);
   const updatedAt = activity && item.followUp ? item.followUp.checkedAt : item.changedAt || match.lastSeenAt;
   const gaps = Array.from(new Set([...match.gaps, ...(item.followUp?.gaps ?? [])]));
   return <article className="hunt-case-row" data-open={selected}>
     <button id={controlId} className="hunt-row-toggle" type="button" aria-expanded={selected} aria-controls={id} onClick={onSelect}>
       <span className={'hunt-priority ' + match.priority}>{match.priority} {priorityLabels[match.priority]}</span>
-      <span className="hunt-row-subject"><strong>{match.title}</strong><span>{reason || detectorLabels[match.detectionKind ?? 'IP_PERIODIC']}</span></span>
+      <span className="hunt-row-subject"><strong>{alert.title}</strong><span>{alert.actor} → {alert.location} · {alert.action}</span></span>
       <span className="hunt-row-meta"><strong>{asset}</strong><span>{activity && item.followUp ? followUpLabels[item.followUp.status] + ' · ' : '최근 기록 '}<RecordedTime value={updatedAt} /></span></span>
       <ChevronDown className="hunt-row-chevron" size={16} aria-hidden="true" />
     </button>
@@ -168,9 +169,9 @@ function AutomaticCase({ item, activity, selected, controlId, related, onRelated
         </div>
         <CaseFacts match={match} assets={assets} onOpenAsset={onOpenAsset} />
         <div className="hunt-detail-evidence">
-          <div className="priority-evidence"><h4>판정 근거</h4>
+          <div className="priority-evidence"><details><summary>탐지 규칙과 세부 근거</summary>
             {match.reasons.length ? <ul>{match.reasons.map((line, index) => <li key={index}>{line}</li>)}</ul> : <p>기록된 판정 근거가 없습니다.</p>}
-            <EvidenceTimeline evidence={match.evidence} />
+            </details><EvidenceTimeline evidence={match.evidence} />
           </div>
           <div className="hunt-follow-up">
             <h4>자동 추적 결과</h4>

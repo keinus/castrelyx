@@ -95,16 +95,17 @@ public class SecurityHuntService {
       if (following != null) members.add(following);
       boolean success = following != null;
       out.add(finding(success ? "auth-failure-success" : "auth-burst", key, members, "THREAT", success ? "P1" : "P2",
-          success ? "반복 로그인 실패 후 성공" : "반복 로그인 실패 · 자격 증명 공격 의심",
-          "같은 수집원·접속 원본·대상에서 5분 이내 " + burst.size() + "건의 인증 실패" + (success ? " 후 10분 이내 성공 기록이 관측되었습니다." : "가 관측되었습니다."),
+          success ? "비밀번호 추측 의심 · 반복 실패 후 로그인 성공" : "비밀번호 추측 의심 · 로그인 반복 실패",
+          identity(last) + "에서 " + target(last) + "에 5분 안에 로그인을 " + burst.size() + "회 실패했습니다."
+              + (success ? " 마지막 실패 후 10분 안에 로그인 성공도 기록됐습니다." : ""),
           List.of("실패 기록 " + burst.size() + "건 / 최대 5분", "접속 원본: " + identity(last), "대상: " + target(last)),
           List.of("사용자 본인의 접속·오입력인지 확인하세요.", "성공 세션의 계정·명령·변경 기록을 확인하고 필요하면 대응 절차를 시작하세요."),
           "자동화 인증 오류나 사용자 재시도일 수 있습니다. 계정 필드가 없으면 동일 계정 여부는 미확인이고, Zeek SSH 인증은 추정입니다."));
     });
     group(events, HuntEvent::unsuccessfulTcp, e -> e.sensorKey() + "|" + e.sourceIp + "|" + e.targetIp).forEach((key, candidates) -> {
       var window = burst(candidates, 10, e -> e.targetPort, 10);
-      if (!window.isEmpty()) out.add(finding("port-scan", key, window, "THREAT", "P2", "여러 포트 탐색 의심",
-          "같은 출발지에서 같은 대상으로 5분 이내 서로 다른 TCP 포트 10개 이상에 실패한 연결 시도가 관측되었습니다.",
+      if (!window.isEmpty()) out.add(finding("port-scan", key, window, "THREAT", "P2", "포트 스캔 의심",
+          window.getFirst().sourceIp + "에서 " + window.getFirst().targetIp + "의 서로 다른 TCP 포트 10개 이상에 5분 안에 접속을 시도했고 연결에 실패했습니다.",
           List.of("출발지: " + window.getFirst().sourceIp, "대상: " + window.getFirst().targetIp,
               "서로 다른 목적지 포트: " + window.stream().map(e -> e.targetPort).distinct().count()),
           List.of("허용된 취약점 점검·모니터링 장비인지 확인하세요.", "대상 서비스와 방화벽 기록을 함께 조사하세요."),
@@ -112,8 +113,8 @@ public class SecurityHuntService {
     });
     group(events, HuntEvent::unsuccessfulTcp, e -> e.sensorKey() + "|" + e.sourceIp + "|" + e.targetPort).forEach((key, candidates) -> {
       var window = burst(candidates, 20, e -> e.targetIp, 20);
-      if (!window.isEmpty()) out.add(finding("host-scan", key, window, "THREAT", "P2", "여러 호스트 탐색 의심",
-          "같은 출발지에서 같은 TCP 포트로 5분 이내 서로 다른 대상 20개 이상에 실패한 연결을 시도했습니다.",
+      if (!window.isEmpty()) out.add(finding("host-scan", key, window, "THREAT", "P2", "여러 호스트의 같은 포트 탐색 의심",
+          window.getFirst().sourceIp + "에서 5분 안에 장비 20대 이상의 TCP 포트 " + window.getFirst().targetPort + "에 접속을 시도했고 연결에 실패했습니다.",
           List.of("출발지: " + window.getFirst().sourceIp, "목적지 포트: " + window.getFirst().targetPort,
               "서로 다른 대상: " + window.stream().map(e -> e.targetIp).distinct().count()),
           List.of("발신 호스트의 점검 작업 여부를 확인하세요.", "대상 대역의 연결·차단 기록을 조사하세요."),
@@ -177,6 +178,8 @@ public class SecurityHuntService {
   private static Finding finding(String rule, String key, List<HuntEvent> members, String category, String priority,
       String title, String explanation, List<String> evidence, List<String> steps, String caveat) {
     var sorted = members.stream().sorted(TIME).toList();
+    String sensor = sorted.getFirst().sourceId;
+    if (!sensor.isBlank()) explanation += " 탐지 센서 " + sensor + ".";
     String id = UUID.nameUUIDFromBytes((rule + key + sorted.getFirst().id).getBytes(StandardCharsets.UTF_8)).toString();
     return new Finding(id, new HuntAssessment(category, priority, title, explanation, "MEDIUM", evidence, steps, caveat, rule), sorted);
   }
